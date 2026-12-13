@@ -14,8 +14,13 @@ toggle -a, change -e, switch 180/90 symmetry), or the best one again. A config t
 each failure doubles its round length (up to --max-round) and halves its chance of being picked,
 so hard (high-scoring) settings still get long runs.
 State: climb_state.json (configs and their best scores), climb.log.
+
+The generator inherits the environment, so its exact uniqueness test can be switched to cspuz:
+NLGEN_EXACT=sat NLGEN_SAT=<numlin_sat with flow constraints> NLGEN_SAT_TIMEOUT=90, and
+NLGEN_TIMEOUT_LOG=FILE to keep the candidates that hit the limit for retry_timeouts.py.
+NUMLIN_SAT_SHORT=<same build> makes the verification use it for the short-circuit test.
 """
-import argparse, json, os, random, re, subprocess, sys, tempfile, time
+import argparse, json, os, random, re, signal, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,6 +41,7 @@ ap.add_argument("--live", default="live")
 ap.add_argument("--max-n", type=int, default=40)
 ap.add_argument("--min-n", type=int, default=10)   # 大盤専用の探索は 26 などにする
 ap.add_argument("--max-round", type=int, default=14400)
+ap.add_argument("--fixed", action="store_true")     # 条件を動かさず --start のまま回し続ける（壁際 0・隣接禁止などの指定用）
 a = ap.parse_args()
 live = Path(a.live); live.mkdir(exist_ok=True)
 state_f = Path("climb_state.json")
@@ -73,6 +79,8 @@ def fix(n, k, a_, e, s=180):
 
 
 def neighbours(c):
+    if a.fixed:
+        return []
     n, k, a_, e, s = c
     out = [fix(n, k - 2, a_, e, s), fix(n + 1, k + 1, a_, e, s), fix(n, k, 1 - a_, e, s), fix(n, k, a_, e + 1, s),
            fix(n, k, a_, e - 1, s), fix(n + 1, k - 1, a_, e, s), fix(n, k, a_, e, 90 if s == 180 else 180)]
@@ -96,14 +104,27 @@ def run_round(c, secs):
     n, k, a_, e, s = c
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "gen.txt"
-        cmd = ["perl", "-e", f"alarm {secs}; exec @ARGV", "nice", "-n", "10", a.cli, "nl-gen", "-h", str(n), "-w", str(n),
+        cmd = ["nice", "-n", "10", a.cli, "nl-gen", "-h", str(n), "-w", str(n),
                "-j", str(a.threads), "-s", str(s), "--min-clue", str(k), "--max-clue", str(k), "--fast-sym", "--turn-bias", "-p"]
         if a_:
             cmd.append("-a")
         if e:
             cmd += ["-e", str(e)]
         with open(out, "w") as f:
-            subprocess.run(cmd, stdout=f, stderr=subprocess.DEVNULL, env=dict(os.environ, NLGEN_NO_CROSS="1"))
+            # 生成器を自分の組（プロセスグループ）で動かし、時間が来たら組ごと止める。
+            # NLGEN_EXACT=sat のとき生成器が起動する numlin_sat も一緒に止まる。
+            p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.DEVNULL, env=dict(os.environ, NLGEN_NO_CROSS="1"),
+                                 start_new_session=True)
+            try:
+                p.wait(timeout=secs)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
         text = out.read_text()
     kept = []
     for w, h, block, toks in boards(text):
@@ -114,7 +135,17 @@ def run_round(c, secs):
         return 0, 0
     with ThreadPoolExecutor(a.threads) as ex:
         confs = list(ex.map(lambda b: conf_of(b[1][0], b[1][1], b[1][3]), kept))
-    ranked = sorted(zip(confs, [b for _, b in kept]), key=lambda x: -x[0])[:a.verify]
+    order = sorted(zip(confs, [b for _, b in kept]), key=lambda x: -x[0])
+    ranked = order[:a.verify]
+
+    def unresolved(stage, w, h, toks, why=""):
+        """確認できなかった盤も捨てない（生成器の判定は通っている）。あとで回し直せるよう条件と URL を残す。"""
+        from puzrs_import import url_of
+        with open("unresolved.jsonl", "a") as f:
+            f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "stage": stage, "config": list(c),
+                                "url": url_of(h, w, toks), "why": why}) + "\n")
+    for _, (w, h, block, toks) in order[a.verify:]:
+        unresolved("not-verified", w, h, toks, f"more than --verify {a.verify} boards in the round")
 
     def verify(item):
         cf, (w, h, block, toks) = item
@@ -122,6 +153,7 @@ def run_round(c, secs):
             r = sat_check(h, w, toks, a.sat, 3600)
         except Exception as e:                 # SAT の時間切れなどはこの盤を見送るだけ（探索は止めない）
             log("verify skipped", type(e).__name__)
+            unresolved("verify", w, h, toks, type(e).__name__)
             return None
         if not r["unique"]:
             return None

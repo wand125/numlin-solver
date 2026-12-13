@@ -75,11 +75,12 @@ if __name__ == "__main__":
             print(r.get("index"), f"{t:.3f}", f"{l:.3f}", varied(r["w"], r["answer"]))
 
 
-def score(w, h, rows, paths, unique=True, conf=None):
-    """Catalog quality 0-100 (same as the catalog page): mean of 7 parts in 0..1 -
-    turn, long, hint sparsity, difficulty (log conflicts, None -> 0.5), size (side 10 -> 0, 25 -> 1),
+def score(w, h, rows, paths, unique=True, conf=None, hand=None):
+    """Catalog quality 0-100 (same as the catalog page): mean of 8 parts in 0..1 -
+    turn, long, hint sparsity, difficulty (mean of available log conflicts and hand, neither -> 0.5),
+    size (side 10 -> 0, 25 -> 1),
     no adjacent clues (orthogonal pair 1, diagonal pair 0.5, divided by clue cells; 0.5 -> 0), away from walls (ring 0 clue counts 1, ring 1 counts 0.5,
-    divided by the number of clue cells). Non point-symmetric placement x0.8, 4-fold (90°) symmetric x1.1 (max 100). rows: list of strings/lists, "." empty."""
+    divided by the number of clue cells), detour ratio (total path length / total Manhattan distance of the pairs; 1.3 -> 0, 2.0 -> 1). Non point-symmetric placement x0.8, 4-fold (90°) symmetric x1.1 (max 100). rows: list of strings/lists, "." empty."""
     import math
     if not unique:
         return 0, {}
@@ -90,14 +91,24 @@ def score(w, h, rows, paths, unique=True, conf=None):
     r0 = sum(min(x, y, w - 1 - x, h - 1 - y) == 0 for x, y in cl)
     r1 = sum(min(x, y, w - 1 - x, h - 1 - y) == 1 for x, y in cl)
     cl01 = lambda v: min(1, max(0, v))
+    sat = None if conf is None else min(1, math.log1p(conf) / math.log1p(600))
+    difficulty = [d for d in (sat, hand) if d is not None]
     parts = {"ts": cl01((t - .10) / .25), "ls": cl01((.60 - l) / .55),
              "hs": cl01((1.2 - len(paths) / (w * h) ** .5) / .6),
-             "ds": .5 if conf is None else min(1, math.log1p(conf) / math.log1p(600)),
+             "ds": sum(difficulty) / len(difficulty) if difficulty else .5,
              "zs": cl01(((w * h) ** .5 - 10) / 15), "as": 1 - min(1, (adj / len(cl) if cl else 0) / .5),
              "ws": 1 - (r0 + .5 * r1) / len(cl) if cl else 1}
-    q = round(1 + 99 * sum(parts.values()) / 7)
+    sl = sum(len(p) - 1 for p in paths)                                   # 線の長さの合計
+    sd = sum(abs(p[0] % w - p[-1] % w) + abs(p[0] // w - p[-1] // w) for p in paths)   # 数字の組のマンハッタン距離の合計
+    parts["rs"] = .5 if not sd else cl01((sl / sd - 1.3) / .7)            # 回り道率 1.3 -> 0, 2.0 -> 1
+    # 測定済みの盤はカタログの Math.round と同じく 0.5 を切り上げる。
+    # hand を渡さない既存の生成処理では従来の丸め方を保つ。
+    def points(value):
+        return round(value) if hand is None else math.floor(value + .5)
+
+    q = points(1 + 99 * sum(parts.values()) / 8)
     if any((rows[y][x] != ".") != (rows[h - 1 - y][w - 1 - x] != ".") for x, y in cl):
-        q = max(1, round(q * .8))
+        q = max(1, points(q * .8))
     elif w == h and all((rows[y][x] != ".") == (rows[x][w - 1 - y] != ".") for y in range(h) for x in range(w)):
-        q = min(100, round(q * 1.1))          # 90° 回転でも重なる 4 回対称は点対称より上
+        q = min(100, points(q * 1.1))         # 90° 回転でも重なる 4 回対称は点対称より上
     return q, parts

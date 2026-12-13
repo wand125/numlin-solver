@@ -6,9 +6,10 @@
 
 | ファイル | 内容 |
 |---|---|
-| [numberlink-generator.patch](numberlink-generator.patch) | puzrs の `1140a61c93989f006482a5086f219eca035f9ab6` に当てる差分（`src/cli/nl_generator.rs` と `src/numberlink/` の 4 ファイル） |
+| [numberlink-generator.patch](numberlink-generator.patch) | puzrs の `1140a61c93989f006482a5086f219eca035f9ab6` に当てる差分（`src/cli/` の 2 ファイルと `src/numberlink/` の 6 ファイル） |
 | [RESULTS-fast-sym.md](RESULTS-fast-sym.md) | 少ない組数の点対称の配置を速く探す `--fast-sym` の説明と測定 |
 | [RESULTS-varied.md](RESULTS-varied.md) | 単調でない解を作る `--turn-bias` と形の条件の説明と測定 |
+| [RESULTS-screening.md](RESULTS-screening.md) | 大きい盤の唯一性判定を SAT に替える指定と、別解を安く見つける検査の説明と測定 |
 
 ## 準備
 
@@ -55,7 +56,9 @@ SAT=../../../cspuz_core/target/release/numlin_sat
 
 元からある指定はそのまま使えます。`-h`・`-w` は盤の大きさ、`-j` はスレッド数、`-s 180` は点対称、`-s 90` は 90° 回しても重なる配置（全マスを通る解では、一辺と組の数がどちらも偶数のときだけ作れます）、`-a` は隣り合う数字なし、`-e N` は外周 N 列に数字なし、`-m` は最短経路長、`-p` は所要時間の内訳の表示です。できた盤面は標準出力に出ます。
 
-環境変数 `NLGEN_COUNT=1` は試行の内訳を標準エラーに出します。`NLGEN_NO_CROSS=1` は中央の横線へ誘導する既定の動作を外します。横縞の盤が増えるときに使います。
+`cli nl-sol` は、標準入力の解（線番号の図）に別解の検査だけを行います。
+
+環境変数 `NLGEN_COUNT=1` は試行の内訳を標準エラーに出します。`NLGEN_NO_CROSS=1` は中央の横線へ誘導する既定の動作を外します。横縞の盤が増えるときに使います。20×20 以上では、唯一性の厳密判定を SAT に替える `NLGEN_EXACT=sat` と、別解を安く見つける `NLGEN_LOCAL_SCREEN=1`・`NLGEN_WINDOW=…` を使います。[RESULTS-screening.md](RESULTS-screening.md)
 
 ## 盤面の条件
 
@@ -65,7 +68,7 @@ SAT=../../../cspuz_core/target/release/numlin_sat
 - **対称**: 点対称にするのは数字の位置だけです。番号の割り当てと解の線は対称にしません。
 - **単調でない解**（[shape.py](../shape.py)）: 曲がり率（曲がり角の数 ÷ 線が通るマスの数）が 0.20 以上、長直線率（盤の幅の半分以上の直線に属するマスの数 ÷ 線が通るマスの数）が 0.35 以下。10×10・6 組のような小さく組の少ない盤だけ、長直線率を 0.5 まで許します。
 
-`shape.score` は盤を 0〜100 で採点します。複数解は 0 です。唯一解は、曲がり率、長直線率、組の少なさ、難しさ、盤の大きさ、数字が隣り合わないこと、数字が壁から離れていることの 7 項目の平均です。難しさは `numlin_sat --full-cover --stats --max 2` が出す conflicts で測ります。人は全マスを通ると仮定して解けるので、空きマスを残す解を探す時間では測りません。
+`shape.score` は盤を 0〜100 で採点します。複数解は 0 です。唯一解は、曲がり率、長直線率、組の少なさ、難しさ、盤の大きさ、数字が隣り合わないこと、数字が壁から離れていること、回り道率の 8 項目の平均です。難しさは `numlin_sat --full-cover --stats --max 2` が出す conflicts で測ります。引数 `hand` に手筋の難しさ（[research/assist](../../research/assist/README.md)）を渡すと、conflicts の項との平均になります。人は全マスを通ると仮定して解けるので、空きマスを残す解を探す時間では測りません。
 
 ## 流れ
 
@@ -91,8 +94,11 @@ python3 ../puzrs_import.py work/types20.txt --solver $RS --sat $SAT --jobs 2 --o
 | [climb.py](../climb.py) | 盤の大きさ・組数・指定を 1 ラウンドずつ変え、`shape.score` が高い条件へ寄せていく |
 | [stepgen.sh](../stepgen.sh) | 大きい盤で、組数を 2 ずつ下げながら生成を続ける |
 | [stream.py](../stream.py) | 動いている生成器の出力を見張り、新しい型の盤をすぐ検証に回す |
+| [retry_timeouts.py](../retry_timeouts.py) | SAT の判定が時間切れになった候補を、長い制限で判定し直す |
+| [screen_local.py](../screen_local.py) | 候補の URL の一覧に、別解を安く見つける検査（`cli nl-sol`）をかける |
+| [prune_timeouts.py](../prune_timeouts.py) | 検査で不採用になった候補を、回し直しの待ち行列から外す |
 
-各スクリプトの引数は、ファイル冒頭の説明と `--help` にあります。`reduce_live.py`・`climb.py`・`stream.py` は、通った盤を `live/タグ_大きさ.jsonl` に 1 行ずつ足します。
+各スクリプトの引数は、ファイル冒頭の説明と `--help` にあります。`climb.py --fixed` は条件を動かさず、`--start` の指定のまま生成を続けます。`reduce_live.py`・`climb.py`・`stream.py`・`retry_timeouts.py` は、通った盤を `live/タグ_大きさ.jsonl` に 1 行ずつ足します。
 
 ## ライセンス
 

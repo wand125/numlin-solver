@@ -1,6 +1,7 @@
 """Convert puzrs `nl-gen` output to framed boards, solve each with rowscan_dfs and record the answer."""
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -82,16 +83,21 @@ def paths_from_edges(h, w, hor, ver, rows):
 
 
 def sat_check(h, w, rows, sat, timeout):
-    """SAT (cspuz numlin_sat): no solution leaving a cell empty, then exactly one full-cover solution."""
+    """SAT (cspuz numlin_sat): no solution leaving a cell empty, then exactly one full-cover solution.
+
+    `sat` should be the latest build (flow constraints). If it has no --answer, NUMLIN_SAT_ANSWER names
+    a build that has it for the full-cover step. NUMLIN_SAT_SHORT can name another build for the first
+    (hard) test.
+    """
     url = url_of(h, w, rows)
-    def run(*opts):
-        r = subprocess.run([sat, *opts, url], capture_output=True, text=True, timeout=timeout)
+    def run(*opts, binary=sat):
+        r = subprocess.run([binary, *opts, url], capture_output=True, text=True, timeout=timeout)
         return dict(l.split(": ", 1) for l in r.stdout.splitlines() if ": " in l)
     t0 = time.time()
-    short = run("--short-only")
+    short = run("--short-only", binary=os.environ.get("NUMLIN_SAT_SHORT") or sat)
     if short.get("short-circuit") != "no":
         return {"solver": "sat", "solutions": 2, "unique": False, "elapsed": time.time() - t0, "answer": None}
-    full = run("--full-cover", "--max", "2", "--answer")
+    full = run("--full-cover", "--max", "2", "--answer", binary=os.environ.get("NUMLIN_SAT_ANSWER") or sat)
     n = int(full["solutions (up to 2)"])
     paths = paths_from_edges(h, w, full["answer-h"].split(","), full["answer-v"].split(","), rows) if n == 1 else None
     return {"solver": "sat", "solutions": n, "unique": n == 1, "elapsed": time.time() - t0, "answer": paths,

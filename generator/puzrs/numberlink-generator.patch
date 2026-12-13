@@ -1,8 +1,20 @@
+diff --git a/src/cli/mod.rs b/src/cli/mod.rs
+index 4ec45b9..8d06d9c 100644
+--- a/src/cli/mod.rs
++++ b/src/cli/mod.rs
+@@ -148,6 +148,7 @@ pub fn run_cli() {
+         (Puzzle::Numberlink, Mode::Generator) => {
+             nl_generator::nl_generator_frontend(&args[2..], &program)
+         }
++        (Puzzle::Numberlink, Mode::Solver) => nl_generator::nl_screen_frontend(),
+         (Puzzle::Tapa, Mode::Generator) => {
+             tapa_generator::tapa_generator_frontend(&args[2..], &program)
+         }
 diff --git a/src/cli/nl_generator.rs b/src/cli/nl_generator.rs
-index e0ac75f..2808f9a 100644
+index e0ac75f..b05c688 100644
 --- a/src/cli/nl_generator.rs
 +++ b/src/cli/nl_generator.rs
-@@ -1,6 +1,6 @@
+@@ -1,11 +1,200 @@
  use super::*;
 -use rand;
 -use {numberlink, Symmetry, P};
@@ -10,8 +22,203 @@ index e0ac75f..2808f9a 100644
 +use {numberlink, Grid, Symmetry, P};
  
  use super::getopts::{Matches, Options};
- use std::io::Write;
-@@ -16,10 +16,18 @@ struct GeneratorOption {
+-use std::io::Write;
++use std::io::{Read, Write};
++use std::process::{Command, Stdio};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
++use std::time::Duration;
++
++/// How the exact uniqueness test is done (environment `NLGEN_EXACT`).
++/// `puzrs` (default) is the built-in row-scan solver, `sat` runs the external `numlin_sat`
++/// named by `NLGEN_SAT` (extra flags in `NLGEN_SAT_FLAGS`, time limit per candidate in
++/// `NLGEN_SAT_TIMEOUT` seconds, default 120), `dump` skips the test and only logs the candidate.
++/// `NLGEN_EXACT_LOG=1` writes one line per tested candidate to stderr.
++#[derive(Clone, Copy, PartialEq)]
++enum ExactMode {
++    Puzrs,
++    Sat,
++    Dump,
++}
++
++struct ExactConfig {
++    mode: ExactMode,
++    sat: String,
++    sat_flags: Vec<String>,
++    timeout: Duration,
++    log: bool,
++    /// `NLGEN_TIMEOUT_LOG=FILE`: append `n k a e s url` for every candidate the SAT test gave up on,
++    /// so that a second stage can retry it with a longer limit.
++    timeout_log: Option<String>,
++    /// `NLGEN_LOCAL_SCREEN=N`: reject a candidate when a line and its neighbours (up to N hops)
++    /// already admit another answer. `NLGEN_LOCAL_SCREEN_LOG_ONLY=1` only reports the result.
++    local_hops: i32,
++    local_log_only: bool,
++    local: numberlink::LocalScreenOptions,
++    /// `NLGEN_WINDOW=8,12x30`: screen fixed-boundary windows after the neighbourhoods.
++    window: Option<numberlink::WindowScreenOptions>,
++    /// `NLGEN_SAT_ORDER=count`: count all answers (unused cells allowed) first instead of
++    /// asking for an answer that leaves a cell unused.
++    count_first: bool,
++}
++
++impl ExactConfig {
++    fn from_env() -> ExactConfig {
++        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
++        let mode = match var("NLGEN_EXACT").as_ref().map(|s| s.as_str()) {
++            None | Some("puzrs") => ExactMode::Puzrs,
++            Some("sat") => ExactMode::Sat,
++            Some("dump") => ExactMode::Dump,
++            Some(other) => panic!("NLGEN_EXACT: unknown mode {}", other),
++        };
++        let sat = var("NLGEN_SAT").unwrap_or_else(|| "numlin_sat".to_string());
++        let sat_flags = var("NLGEN_SAT_FLAGS")
++            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
++            .unwrap_or_else(Vec::new);
++        let timeout = var("NLGEN_SAT_TIMEOUT")
++            .map(|s| s.parse::<f64>().expect("NLGEN_SAT_TIMEOUT"))
++            .unwrap_or(120.0);
++        let local_hops = var("NLGEN_LOCAL_SCREEN")
++            .map(|s| s.parse::<i32>().expect("NLGEN_LOCAL_SCREEN"))
++            .unwrap_or(0);
++        ExactConfig {
++            mode,
++            sat,
++            sat_flags,
++            timeout: Duration::from_millis((timeout * 1000.0) as u64),
++            log: var("NLGEN_EXACT_LOG").is_some(),
++            timeout_log: var("NLGEN_TIMEOUT_LOG"),
++            local_hops,
++            local_log_only: var("NLGEN_LOCAL_SCREEN_LOG_ONLY").is_some(),
++            local: if local_hops > 0 {
++                numberlink::LocalScreenOptions::from_env()
++            } else {
++                numberlink::LocalScreenOptions::default()
++            },
++            window: numberlink::WindowScreenOptions::from_env(),
++            count_first: match var("NLGEN_SAT_ORDER").as_ref().map(|s| s.as_str()) {
++                None | Some("short") => false,
++                Some("count") => true,
++                Some(other) => panic!("NLGEN_SAT_ORDER: unknown order {}", other),
++            },
++        }
++    }
++}
++
++/// puzz.link Numberlink URL of `problem`.
++fn numlin_url(problem: &Grid<numberlink::Clue>) -> String {
++    fn flush(out: &mut String, gap: &mut i32) {
++        while *gap > 0 {
++            let k = if *gap < 20 { *gap } else { 20 };
++            out.push((b'f' + k as u8) as char);
++            *gap -= k;
++        }
++    }
++    let mut out = String::new();
++    let mut gap = 0;
++    for y in 0..problem.height() {
++        for x in 0..problem.width() {
++            let numberlink::Clue(c) = problem[P(y, x)];
++            if c <= 0 {
++                gap += 1;
++                continue;
++            }
++            flush(&mut out, &mut gap);
++            if c < 16 {
++                out.push_str(&format!("{:x}", c));
++            } else if c < 256 {
++                out.push_str(&format!("-{:02x}", c));
++            } else {
++                out.push_str(&format!("+{:03x}", c));
++            }
++        }
++    }
++    flush(&mut out, &mut gap);
++    format!(
++        "https://puzz.link/p?numlin/{}/{}/{}",
++        problem.width(),
++        problem.height(),
++        out
++    )
++}
++
++/// Run `numlin_sat` with `extra` flags until `deadline`. `None` means it was killed or failed.
++fn run_sat(cfg: &ExactConfig, extra: &[&str], url: &str, deadline: Instant) -> Option<String> {
++    let mut child = Command::new(&cfg.sat)
++        .args(&cfg.sat_flags)
++        .args(extra)
++        .arg(url)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()
++        .expect("NLGEN_SAT: cannot start numlin_sat");
++    loop {
++        match child.try_wait() {
++            Ok(Some(_)) => break,
++            Ok(None) => {
++                if Instant::now() >= deadline {
++                    let _ = child.kill();
++                    let _ = child.wait();
++                    return None;
++                }
++                thread::sleep(Duration::from_millis(2));
++            }
++            Err(_) => return None,
++        }
++    }
++    let mut text = String::new();
++    child.stdout.take()?.read_to_string(&mut text).ok()?;
++    Some(text)
++}
++
++/// The same acceptance as the built-in test: no answer leaves a cell unused and exactly one
++/// answer covers the board.
++fn sat_exact(cfg: &ExactConfig, url: &str) -> &'static str {
++    let deadline = Instant::now() + cfg.timeout;
++    let key = "solutions (up to 2): ";
++    if cfg.count_first {
++        // Exactly one answer overall; the full-cover run below then shows that it covers the board.
++        match run_sat(cfg, &["--max", "2"], url, deadline) {
++            None => return "timeout-count",
++            Some(out) => {
++                match out.lines().find(|l| l.starts_with(key)).map(|l| l[key.len()..].trim()) {
++                    Some("1") => {}
++                    Some("0") => return "none",
++                    Some(_) => return "multi",
++                    None => return "error",
++                }
++            }
++        }
++    } else {
++        match run_sat(cfg, &["--short-only"], url, deadline) {
++            None => return "timeout-short",
++            Some(out) => {
++                if out.lines().any(|l| l.trim() == "short-circuit: yes") {
++                    return "short";
++                }
++                if !out.lines().any(|l| l.trim() == "short-circuit: no") {
++                    return "error";
++                }
++            }
++        }
++    }
++    match run_sat(cfg, &["--full-cover", "--max", "2"], url, deadline) {
++        None => "timeout-full",
++        Some(out) => {
++            match out.lines().find(|l| l.starts_with(key)).map(|l| l[key.len()..].trim()) {
++                Some("1") => "unique",
++                Some("0") => "none",
++                Some(_) => "multi",
++                None => "error",
++            }
++        }
++    }
++}
+ 
+ #[derive(Clone, Copy, Debug)]
+ struct GeneratorOption {
+@@ -16,10 +205,18 @@ struct GeneratorOption {
      symmetry: Symmetry,
      minimum_path_length: i32,
      empty_width: i32,
@@ -30,7 +237,7 @@ index e0ac75f..2808f9a 100644
  }
  
  fn parse_symmetry(s: String) -> Result<Symmetry, CliError> {
-@@ -49,24 +57,66 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
+@@ -49,24 +246,66 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
          .opt_str("s")
          .map(parse_symmetry)
          .unwrap_or(Ok(Symmetry::none()))?;
@@ -113,7 +320,7 @@ index e0ac75f..2808f9a 100644
      let use_profiler = matches.opt_present("use-profiler");
      let prioritized_extension = matches.opt_present("prioritized-extension");
      let corner = match matches.opt_str("corner") {
-@@ -96,139 +146,288 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
+@@ -96,139 +335,406 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
          symmetry,
          minimum_path_length,
          empty_width,
@@ -149,8 +356,6 @@ index e0ac75f..2808f9a 100644
 -        let cost_generator = cost_generator.clone();
 -        let cost_pretest = cost_pretest.clone();
 -        let cost_exact_test = cost_exact_test.clone();
--
--        let opts = opts;
 +enum Attempt {
 +    NoPlacement,
 +    OutsideRange,
@@ -160,8 +365,7 @@ index e0ac75f..2808f9a 100644
 +    Accepted(Grid<numberlink::Clue>),
 +}
  
--        ths.push(thread::spawn(move || {
--            let start = Instant::now();
+-        let opts = opts;
 +#[derive(Default)]
 +struct Timers {
 +    generator: Mutex<f64>,
@@ -169,7 +373,8 @@ index e0ac75f..2808f9a 100644
 +    exact: Mutex<f64>,
 +}
  
--            let mut generator = numberlink::PlacementGenerator::new(height, width);
+-        ths.push(thread::spawn(move || {
+-            let start = Instant::now();
 +impl Timers {
 +    fn report(&self) {
 +        let g = *self.generator.lock().unwrap();
@@ -181,6 +386,23 @@ index e0ac75f..2808f9a 100644
 +                g, 100.0 * g / total, p, 100.0 * p / total, e, 100.0 * e / total);
 +        }
 +    }
++}
+ 
+-            let mut generator = numberlink::PlacementGenerator::new(height, width);
++fn in_clue_range(
++    placement: &numberlink::LinePlacement,
++    min: Option<i32>,
++    max: Option<i32>,
++) -> bool {
++    if min.is_none() && max.is_none() {
++        return true;
++    }
++    let pairs = (0..placement.height())
++        .flat_map(|y| (0..placement.width()).map(move |x| P(y, x)))
++        .filter(|&p| placement.is_endpoint(p))
++        .count() as i32
++        / 2;
++    min.map_or(true, |lo| lo <= pairs) && max.map_or(true, |hi| pairs <= hi)
 +}
  
 -            let mut rng = rand::thread_rng();
@@ -201,20 +423,11 @@ index e0ac75f..2808f9a 100644
 -                    clue_limit: opts.max_clue,
 -                    prioritized_extension: opts.prioritized_extension,
 -                };
-+fn in_clue_range(
-+    placement: &numberlink::LinePlacement,
-+    min: Option<i32>,
-+    max: Option<i32>,
-+) -> bool {
-+    if min.is_none() && max.is_none() {
-+        return true;
++fn window_fields(result: &numberlink::WindowScreenResult) -> (&'static str, String, P) {
++    match result.hit {
++        Some(hit) => ("fail", format!("{}x{}", hit.height, hit.width), hit.origin),
++        None => ("pass", String::from("none"), P(-1, -1)),
 +    }
-+    let pairs = (0..placement.height())
-+        .flat_map(|y| (0..placement.width()).map(move |x| P(y, x)))
-+        .filter(|&p| placement.is_endpoint(p))
-+        .count() as i32
-+        / 2;
-+    min.map_or(true, |lo| lo <= pairs) && max.map_or(true, |hi| pairs <= hi)
 +}
  
 -                let placement = run_timed!(
@@ -238,6 +451,7 @@ index e0ac75f..2808f9a 100644
 +    rng: &mut R,
 +    search: Option<&mut numberlink::SearchStats>,
 +    timers: &Timers,
++    exact: &ExactConfig,
 +) -> Attempt {
 +    let end = numberlink::generate_endpoint_constraint(
 +        opts.height,
@@ -280,20 +494,128 @@ index e0ac75f..2808f9a 100644
 +            return Attempt::Monotone;
 +        }
 +    }
-+    if !run_timed!(
++    let completed = match run_timed!(
 +        pre_time,
 +        profile,
-+        numberlink::uniqueness_pretest(&placement)
++        numberlink::uniqueness_pretest_sets(&placement)
 +    ) {
++        Some(sets) => sets,
++        None => return Attempt::PretestFailed,
++    };
++    let problem = numberlink::extract_problem(&placement, rng);
++    let mut rejected = false;
++    if exact.local_hops > 0 {
++        // Cheap proof of non-uniqueness before the expensive test (see uniqueness_pretest_local).
++        let mut line = String::from("local");
++        let mut start = Instant::now();
++        let report = |hop, stage| {
++            let pass = stage == numberlink::LocalStage::None;
++            if exact.log {
++                line.push_str(&format!(
++                    " h{}={} t{}={:.3}",
++                    hop,
++                    if pass { "pass" } else { "fail" },
++                    hop,
++                    start.elapsed().as_secs_f64()
++                ));
++                start = Instant::now();
++            }
++            pass || exact.local_log_only
++        };
++        let result = run_timed!(
++            pre_time,
++            profile,
++            exact
++                .local
++                .screen(&placement, exact.local_hops, completed, report)
++        );
++        if exact.log {
++            eprintln!("{} {} url={}", line, result, numlin_url(&problem));
++        }
++        rejected = !result.pass() && !exact.local_log_only;
++    }
++    // With logging enabled, give every candidate a window record, including
++    // candidates already rejected by the neighbourhood screen.
++    if let Some(window) = exact.window.as_ref().filter(|_| !rejected || exact.log) {
++        let start = Instant::now();
++        let result = run_timed!(pre_time, profile, window.screen(&placement));
++        if exact.log {
++            let secs = start.elapsed().as_secs_f64();
++            let (verdict, size, P(y, x)) = window_fields(&result);
++            eprintln!(
++                "window verdict={} size={} at={},{} budget_out={} steps={} secs={:.3} url={}",
++                verdict,
++                size,
++                y,
++                x,
++                result.budget_out,
++                result.steps,
++                secs,
++                numlin_url(&problem)
++            );
++        }
++        rejected |= !result.pass() && !exact.local_log_only;
++    }
++    if rejected {
 +        return Attempt::PretestFailed;
 +    }
-+    let problem = numberlink::extract_problem(&placement, rng);
-+    let ans = run_timed!(
-+        exact_time,
-+        profile,
-+        numberlink::solve2(&problem, Some(2), false, true)
-+    );
-+    if ans.len() == 1 && !ans.found_not_fully_filled {
++    let started = Instant::now();
++    let verdict = match exact.mode {
++        ExactMode::Dump => "dump",
++        ExactMode::Sat => {
++            let url = numlin_url(&problem);
++            run_timed!(exact_time, profile, sat_exact(exact, &url))
++        }
++        ExactMode::Puzrs => {
++            let ans = run_timed!(
++                exact_time,
++                profile,
++                numberlink::solve2(&problem, Some(2), false, true)
++            );
++            if ans.found_not_fully_filled {
++                "short"
++            } else if ans.len() == 1 {
++                "unique"
++            } else if ans.len() == 0 {
++                "none"
++            } else {
++                "multi"
++            }
++        }
++    };
++    if exact.log || exact.mode == ExactMode::Dump {
++        let t = started.elapsed();
++        eprintln!(
++            "exact verdict={} secs={:.3} url={}",
++            verdict,
++            t.as_secs() as f64 + t.subsec_nanos() as f64 / 1e9,
++            numlin_url(&problem)
++        );
++    }
++    if verdict.starts_with("timeout") {
++        if let Some(ref path) = exact.timeout_log {
++            let line = format!(
++                "{} {} {} {} {} {}\n",
++                opts.height,
++                opts.max_clue.unwrap_or(0),
++                if opts.no_adjacent_clues { 1 } else { 0 },
++                opts.empty_width,
++                if opts.symmetry.tetrad {
++                    90
++                } else if opts.symmetry.dyad {
++                    180
++                } else {
++                    0
++                },
++                numlin_url(&problem)
++            );
++            // One short write per line; O_APPEND keeps lines from different threads apart.
++            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                let _ = f.write_all(line.as_bytes());
++            }
++        }
++    }
++    if verdict == "unique" {
 +        Attempt::Accepted(problem)
 +    } else {
 +        Attempt::ExactTestFailed
@@ -383,11 +705,13 @@ index e0ac75f..2808f9a 100644
 +    let counts = Arc::new(Mutex::new(Counts::default()));
 +    let timers = Arc::new(Timers::default());
 +    let periodic = std::env::var_os("NLGEN_COUNT").is_some() || opts.search_stats;
++    let exact = Arc::new(ExactConfig::from_env());
 +    let start = Instant::now();
 +    let mut ths = vec![];
 +    for worker in 0..opts.jobs {
 +        let counts = counts.clone();
 +        let timers = timers.clone();
++        let exact = exact.clone();
 +        ths.push(thread::spawn(move || {
 +            let mut generator = if opts.fast_sym {
 +                numberlink::PlacementGenerator::new_fast_sym(
@@ -410,9 +734,9 @@ index e0ac75f..2808f9a 100644
 +                };
 +                let result = if let Some(seed) = opts.seed {
 +                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed.wrapping_add(id));
-+                    generate_one(&opts, &mut generator, &mut rng, search, &timers)
++                    generate_one(&opts, &mut generator, &mut rng, search, &timers, &exact)
 +                } else {
-+                    generate_one(&opts, &mut generator, &mut rng, search, &timers)
++                    generate_one(&opts, &mut generator, &mut rng, search, &timers, &exact)
 +                };
 +                let mut c = counts.lock().unwrap();
 +                c.attempts += 1;
@@ -504,7 +828,7 @@ index e0ac75f..2808f9a 100644
      let mut options = Options::new();
      options.optflag("", "help", "Show this help menu");
      options.optopt("h", "height", "Height of desired problems", "10");
-@@ -254,7 +453,43 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+@@ -254,7 +760,43 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
          "Put one clue within specified range from each corner",
          "1,3",
      );
@@ -549,11 +873,74 @@ index e0ac75f..2808f9a 100644
      options.optflag("p", "use-profiler", "Enable profiler");
      options.optflag(
          "r",
-@@ -262,6 +497,11 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+@@ -262,6 +804,74 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
          "Use prioritized extension in generator",
      );
  
 +    options
++}
++
++/// `nl-sol`: run the line-neighbourhood screen (uniqueness_pretest_local) on answers read from stdin.
++/// Each board is a line `H W` followed by H lines of W integers, the line id of every cell (cells
++/// of one line share an id). Prints `pass|fail SECS stage=... budget_out=N steps=N`.
++/// Only `fail` proves an alternative. NLGEN_LOCAL_SCREEN defaults to 1 for this subcommand.
++/// NLGEN_WINDOW appends independent window statistics even if the first screen failed.
++pub fn nl_screen_frontend() -> Result<(), CliError> {
++    let hops = std::env::var("NLGEN_LOCAL_SCREEN")
++        .ok()
++        .and_then(|s| s.parse::<i32>().ok())
++        .unwrap_or(1);
++    let window = numberlink::WindowScreenOptions::from_env();
++    let mut text = String::new();
++    io::stdin().read_to_string(&mut text)?;
++    let mut tokens = text
++        .split_whitespace()
++        .map(|t| t.parse::<i32>().expect("integer"));
++    while let Some(height) = tokens.next() {
++        let width = tokens.next().expect("width");
++        let mut ids = Grid::new(height, width, -1);
++        for y in 0..height {
++            for x in 0..width {
++                ids[P(y, x)] = tokens.next().expect("line id");
++            }
++        }
++        let mut placement = numberlink::LinePlacement::new(height, width);
++        for y in 0..height {
++            for x in 0..width {
++                if x + 1 < width {
++                    placement.set_right(P(y, x), ids[P(y, x)] == ids[P(y, x + 1)]);
++                }
++                if y + 1 < height {
++                    placement.set_down(P(y, x), ids[P(y, x)] == ids[P(y + 1, x)]);
++                }
++            }
++        }
++        let t = Instant::now();
++        let result = numberlink::uniqueness_pretest_local(&placement, hops);
++        let secs = if hops > 0 {
++            t.elapsed().as_secs_f64()
++        } else {
++            0.0
++        };
++        let mut line = format!(
++            "{} {:.3} {}",
++            if result.pass() { "pass" } else { "fail" },
++            secs,
++            result
++        );
++        if let Some(ref window) = window {
++            let start = Instant::now();
++            let result = window.screen(&placement);
++            let secs = start.elapsed().as_secs_f64();
++            let (verdict, size, P(y, x)) = window_fields(&result);
++            line.push_str(&format!(
++                " window={} wsize={} wat={},{} wbudget_out={} wsteps={} wsecs={:.3}",
++                verdict, size, y, x, result.budget_out, result.steps, secs
++            ));
++        }
++        println!("{}", line);
++    }
++    Ok(())
 +}
 +
 +pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliError> {
@@ -561,7 +948,7 @@ index e0ac75f..2808f9a 100644
      let matches = options.parse(&args[..])?;
  
      if matches.opt_present("help") {
-@@ -273,3 +513,66 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+@@ -273,3 +883,66 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
      let opts = parse_options(&matches)?;
      run_generator(opts)
  }
@@ -629,7 +1016,7 @@ index e0ac75f..2808f9a 100644
 +    }
 +}
 diff --git a/src/numberlink/generator.rs b/src/numberlink/generator.rs
-index 2888f6f..89f3924 100644
+index 2888f6f..49ce770 100644
 --- a/src/numberlink/generator.rs
 +++ b/src/numberlink/generator.rs
 @@ -4,6 +4,7 @@ use super::*;
@@ -1167,7 +1554,98 @@ index 2888f6f..89f3924 100644
          }
      }
  }
-@@ -589,17 +951,18 @@ fn check_symmetry(field: &AnswerField) -> bool {
+@@ -417,33 +779,56 @@ pub fn extract_problem<R: Rng>(placement: &LinePlacement, rng: &mut R) -> Grid<C
+ /// If `false` is returned, the problem is guaranteed to have several solutions.
+ /// However, even if `true` is returned, it is still possible that the problem has several solutions.
+ pub fn uniqueness_pretest(placement: &LinePlacement) -> bool {
+-    let height = placement.height();
+-    let width = placement.width();
+-    let ids = match placement.extract_chain_groups() {
+-        Some(ids) => ids,
+-        None => return false,
+-    };
++    uniqueness_pretest_sets(placement).is_some()
++}
++
++/// Keep the original line ids, including after transposition, so the local
++/// screen can reuse completed half-board checks without touching the RNG.
++pub(crate) fn uniqueness_pretest_sets(placement: &LinePlacement) -> Option<Vec<Vec<bool>>> {
++    let transpose = std::env::var("NLGEN_PRETEST_TRANSPOSE").ok().as_deref() == Some("1");
++    pretest_directions(placement, transpose)
++}
+ 
+-    if !uniqueness_pretest_horizontal(&ids) {
+-        return false;
++fn pretest_directions(placement: &LinePlacement, transpose: bool) -> Option<Vec<Vec<bool>>> {
++    let ids = placement.extract_chain_groups()?;
++    let mut completed = Vec::new();
++    if !uniqueness_pretest_horizontal(&ids, &mut completed) {
++        return None;
+     }
+-    if height == width {
+-        let mut ids_fliped = Grid::new(width, height, -1);
+-        for y in 0..height {
+-            for x in 0..width {
+-                let pos = P(y, x);
+-                ids_fliped[pos] = ids[pos];
++    if transpose {
++        let mut transposed = Grid::new(ids.width(), ids.height(), -1);
++        for y in 0..ids.height() {
++            for x in 0..ids.width() {
++                transposed[P(x, y)] = ids[P(y, x)];
+             }
+         }
+-
+-        if !uniqueness_pretest_horizontal(&ids_fliped) {
+-            return false;
++        if !uniqueness_pretest_horizontal(&transposed, &mut completed) {
++            return None;
+         }
+     }
++    Some(completed)
++}
+ 
+-    true
++#[test]
++fn half_boards_are_distinct_and_transpose_is_optional() {
++    // Both sides encounter all four rows at once. After transposition each
++    // scan encounters only the first or last two rows of the original.
++    for width in &[4, 6] {
++        let mut placement = LinePlacement::new(4, *width);
++        for y in 0..4 {
++            for x in 0..*width - 1 {
++                placement.set_right(P(y, x), true);
++            }
++        }
++        let mut expected = vec![vec![true; 4]];
++        assert_eq!(pretest_directions(&placement, false).unwrap(), expected);
++        expected.push(vec![true, true, false, false]);
++        expected.push(vec![false, false, true, true]);
++        assert_eq!(pretest_directions(&placement, true).unwrap(), expected);
++    }
+ }
+-fn uniqueness_pretest_horizontal(ids: &Grid<i32>) -> bool {
++
++fn uniqueness_pretest_horizontal(ids: &Grid<i32>, completed: &mut Vec<Vec<bool>>) -> bool {
+     let height = ids.height();
+     let width = ids.width();
+ 
+@@ -503,10 +888,14 @@ fn uniqueness_pretest_horizontal(ids: &Grid<i32>) -> bool {
+             }
+         }
+ 
++        if completed.contains(&checked) {
++            continue;
++        }
+         let ans = solve2(&screen_problem, Some(2), false, true);
+         if ans.len() >= 2 || ans.found_not_fully_filled {
+             return false;
+         }
++        completed.push(checked);
+     }
+     return true;
+ }
+@@ -589,17 +978,18 @@ fn check_symmetry(field: &AnswerField) -> bool {
  
      n_equal as f64 >= (n_equal + n_diff) as f64 * 0.85 + 4.0f64
  }
@@ -1660,10 +2138,24 @@ index 1963bf9..46b22d4 100644
 +    }
 +}
 diff --git a/src/numberlink/mod.rs b/src/numberlink/mod.rs
-index eb15ff6..ae10818 100644
+index eb15ff6..c0fae18 100644
 --- a/src/numberlink/mod.rs
 +++ b/src/numberlink/mod.rs
-@@ -82,6 +82,44 @@ impl LinePlacement {
+@@ -3,11 +3,13 @@ use std::ops::Index;
+ mod generator;
+ mod generator_field;
+ mod io;
++mod local;
+ mod solver2;
+ 
+ pub use self::generator::*;
+ use self::generator_field::*;
+ pub use self::io::*;
++pub use self::local::*;
+ pub use self::solver2::*;
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -82,7 +84,57 @@ impl LinePlacement {
          }
          n_lines == 1
      }
@@ -1705,10 +2197,35 @@ index eb15ff6..ae10818 100644
 +            long_run_cells as f64 / denominator,
 +        )
 +    }
++    fn same_edges(&self, other: &LinePlacement) -> bool {
++        self.height() == other.height()
++            && self.width() == other.width()
++            && (0..(self.height() * (self.width() - 1)) as usize)
++                .all(|i| self.right[i] == other.right[i])
++            && (0..((self.height() - 1) * self.width()) as usize)
++                .all(|i| self.down[i] == other.down[i])
++    }
      pub fn extract_chain_groups(&self) -> Option<Grid<i32>> {
++        self.extract_chains(|_, _| {})
++    }
++    // Let the local screen record each path in order during the same traversal.
++    fn extract_chains<F: FnMut(i32, P)>(&self, mut visit: F) -> Option<Grid<i32>> {
          let height = self.height();
          let width = self.width();
-@@ -148,3 +186,30 @@ impl Index<usize> for AnswerDetail {
+         let mut ids = Grid::new(height, width, -1);
+@@ -97,7 +149,11 @@ impl LinePlacement {
+                     let mut c = pos;
+ 
+                     'traverse: loop {
++                        if ids[c] != -1 {
++                            return None;
++                        }
+                         ids[c] = last_id;
++                        visit(last_id, c);
+                         for &d in &FOUR_NEIGHBOURS {
+                             if c + d != l && self.get_checked(LP::of_vertex(c) + d) {
+                                 l = c;
+@@ -148,3 +204,30 @@ impl Index<usize> for AnswerDetail {
          &self.answers[idx]
      }
  }
@@ -1738,4 +2255,1383 @@ index eb15ff6..ae10818 100644
 +        row.set_right(P(0, 1), true);
 +        assert_eq!(row.shape_ratios(), (0.0, 1.0));
 +    }
++}
+diff --git a/src/numberlink/solver2.rs b/src/numberlink/solver2.rs
+index b08753f..e9ee8cc 100644
+--- a/src/numberlink/solver2.rs
++++ b/src/numberlink/solver2.rs
+@@ -46,6 +46,7 @@ impl SolverField {
+         let mut edge = Grid::new(height * 2 - 1, width * 2 - 1, Edge::Undecided);
+         let mut has_clue = Grid::new(height, width, false);
+         let mut unused = Grid::new(height, width, false);
++        let mut undecided_count = vec![0; (width - 1) as usize];
+         let mut max_clue = 0;
+         for y in 0..height {
+             for x in 0..width {
+@@ -75,6 +76,11 @@ impl SolverField {
+                     another_end[pos] = -(c.0 + 1);
+                     has_clue[pos] = true;
+                 }
++                // Both endpoints have now been read. Count each crossing once, even
++                // when both endpoints are walls. Only later decisions enter history.
++                if x > 0 && edge[LP::of_vertex(pos) + D(0, -1)] == Edge::Undecided {
++                    undecided_count[(x - 1) as usize] += 1;
++                }
+             }
+         }
+         let mut down_left = Grid::new(height, width, false);
+@@ -105,7 +111,6 @@ impl SolverField {
+                 }
+             }
+         }
+-        let undecided_count = vec![height; (width - 1) as usize];
+         let open_end_count = vec![0; width as usize];
+         let mut number_end = vec![(-1, -1); (max_clue + 1) as usize];
+         for y in 0..height {
+@@ -639,11 +644,13 @@ impl fmt::Debug for SolverField {
+         Ok(())
+     }
+ }
+-struct AnswerInfo {
++struct AnswerInfo<'a> {
+     answers: Vec<LinePlacement>,
+     limit: Option<usize>,
+     terminate_on_not_fully_filled: bool,
+     found_not_fully_filled: bool,
++    known: Option<&'a LinePlacement>,
++    step_limit: Option<u64>,
+ }
+ 
+ pub fn solve2(
+@@ -652,12 +659,25 @@ pub fn solve2(
+     disallow_unused_cell: bool,
+     terminate_on_not_fully_filled: bool,
+ ) -> AnswerDetail {
+-    let mut solver_field = SolverField::new(problem, disallow_unused_cell);
++    enumerate(
++        SolverField::new(problem, disallow_unused_cell),
++        limit,
++        terminate_on_not_fully_filled,
++    )
++}
++
++fn enumerate(
++    mut solver_field: SolverField,
++    limit: Option<usize>,
++    terminate_on_not_fully_filled: bool,
++) -> AnswerDetail {
+     let mut answer_info = AnswerInfo {
+         answers: Vec::new(),
+         limit,
+         terminate_on_not_fully_filled,
+         found_not_fully_filled: false,
++        known: None,
++        step_limit: None,
+     };
+     let mut n_steps = 0u64;
+ 
+@@ -676,6 +696,39 @@ pub fn solve2(
+         n_steps,
+     }
+ }
++
++pub enum AlternativeResult {
++    Found(LinePlacement),
++    NoAlternative,
++    BudgetOut,
++}
++
++/// Search for a different wiring, allowing empty cells. The known answer must
++/// solve this sub-board (no edges on UNUSED cells). Steps are counted as in solve2.
++pub fn solve2_with_budget(
++    problem: &Grid<Clue>,
++    known: &LinePlacement,
++    step_limit: u64,
++) -> (AlternativeResult, u64) {
++    let mut field = SolverField::new(problem, false);
++    let mut info = AnswerInfo {
++        answers: Vec::new(),
++        limit: None,
++        terminate_on_not_fully_filled: false,
++        found_not_fully_filled: false,
++        known: Some(known),
++        step_limit: Some(step_limit),
++    };
++    let mut steps = 0;
++    let stopped = search(0, 0, &mut field, &mut info, &mut steps, 0);
++    let result = match info.answers.pop() {
++        Some(answer) => AlternativeResult::Found(answer),
++        None if stopped => AlternativeResult::BudgetOut,
++        None => AlternativeResult::NoAlternative,
++    };
++    (result, steps)
++}
++
+ fn prune_cut(field: &SolverField) -> bool {
+     let width = field.width();
+     let mut accsum = vec![0; width as usize];
+@@ -751,11 +804,24 @@ fn search(
+             }
+         }
+     }
++    // A leaf on the last allowed step still counts. Only an unvisited node
++    // causes a budget stop, propagated through all recursive calls.
++    if answer_info.step_limit == Some(*n_steps) {
++        return true;
++    }
+     *n_steps += 1;
+ 
+     if y == field.height() {
+         // answer found
+-        answer_info.answers.push(field.get_line_placement());
++        let answer = field.get_line_placement();
++        if let Some(known) = answer_info.known {
++            if answer.same_edges(known) {
++                return false;
++            }
++            answer_info.answers.push(answer);
++            return true;
++        }
++        answer_info.answers.push(answer);
+         if answer_info.terminate_on_not_fully_filled {
+             let mut full = true;
+             for y in 0..field.height() {
+@@ -876,6 +942,99 @@ fn search(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use rand::{rngs::StdRng, Rng, SeedableRng};
++
++    #[test]
++    fn wall_cut_capacity_matches_previous_enumeration() {
++        let mut rng = StdRng::seed_from_u64(291074);
++        let mut pruned = 0;
++        let mut solved = 0;
++        for n in 4..=7 {
++            for case in 0..250 {
++                let mut problem = Grid::new(n, n, NO_CLUE);
++                let mut cells = (0..(n * n) as usize).collect::<Vec<_>>();
++                rng.shuffle(&mut cells);
++                let pairs = rng.gen_range(1, n as usize);
++                let walls = rng.gen_range(1, cells.len() / 3 + 1);
++                for i in 0..2 * pairs {
++                    problem[cells[i]] = Clue((i / 2 + 1) as i32);
++                }
++                for &cell in &cells[2 * pairs..2 * pairs + walls] {
++                    problem[cell] = UNUSED;
++                }
++                let mut old = SolverField::new(&problem, false);
++                for x in 0..n - 1 {
++                    let capacity = (0..n)
++                        .filter(|&y| problem[P(y, x)] != UNUSED && problem[P(y, x + 1)] != UNUSED)
++                        .count();
++                    assert_eq!(old.undecided_count[x as usize], capacity as i32);
++                    old.undecided_count[x as usize] = n; // pre-change initialization
++                }
++                let before = enumerate(old, None, false);
++                let after = solve2(&problem, None, false, false);
++                assert_eq!(after.len(), before.len(), "n={} case={}", n, case);
++                for (a, b) in before.answers.iter().zip(&after.answers) {
++                    assert!(a.same_edges(b), "n={} case={}", n, case);
++                }
++                assert!(after.n_steps <= before.n_steps);
++                pruned += usize::from(after.n_steps < before.n_steps);
++                solved += usize::from(after.len() > 0);
++            }
++        }
++        eprintln!("wall cases=1000 solvable={} fewer_steps={}", solved, pruned);
++        assert!(solved > 0 && pruned > 0);
++    }
++
++    #[test]
++    fn budget_is_not_exhaustion_or_a_witness() {
++        let mut unique = Grid::new(1, 5, NO_CLUE);
++        unique[P(0, 0)] = Clue(1);
++        unique[P(0, 4)] = Clue(1);
++        let mut multiple = Grid::new(4, 4, NO_CLUE);
++        multiple[P(0, 0)] = Clue(3);
++        multiple[P(0, 3)] = Clue(3);
++        multiple[P(1, 0)] = Clue(2);
++        multiple[P(2, 1)] = Clue(1);
++        multiple[P(2, 2)] = Clue(2);
++        multiple[P(3, 3)] = Clue(1);
++        for &(p, want_other) in &[(&unique, false), (&multiple, true)] {
++            let all = solve2(p, None, false, false);
++            assert_eq!(all.len() > 1, want_other);
++            let known = &all[0];
++            let (result, steps) = solve2_with_budget(p, known, 10_000);
++            match result {
++                AlternativeResult::Found(other) => assert!(other.same_edges(&all[1])),
++                AlternativeResult::NoAlternative => assert!(!want_other),
++                AlternativeResult::BudgetOut => panic!("unexpected budget stop"),
++            }
++            assert!(steps > 1);
++            for &limit in &[0, 1, steps - 1] {
++                let (result, used) = solve2_with_budget(p, known, limit);
++                assert_eq!(used, limit);
++                match result {
++                    AlternativeResult::BudgetOut => (),
++                    _ => panic!("incomplete search reported a decision"),
++                }
++            }
++            let (exact, used) = solve2_with_budget(p, known, steps);
++            assert_eq!(used, steps);
++            match exact {
++                AlternativeResult::Found(_) => assert!(want_other),
++                AlternativeResult::NoAlternative => assert!(!want_other),
++                AlternativeResult::BudgetOut => panic!("lost the last allowed step"),
++            }
++            if want_other {
++                let first = solve2(p, Some(1), false, false);
++                let (result, used) = solve2_with_budget(p, &all[1], first.n_steps);
++                assert_eq!(used, first.n_steps);
++                match result {
++                    AlternativeResult::Found(other) => assert!(other.same_edges(&all[0])),
++                    _ => panic!("first differing leaf should stop the search"),
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn test_solver_unused_cells() {
+         let problem_base = [
+diff --git a/src/numberlink/local.rs b/src/numberlink/local.rs
+new file mode 100644
+index 0000000..c154f92
+--- /dev/null
++++ b/src/numberlink/local.rs
+@@ -0,0 +1,692 @@
++//! Look for a second wiring inside whole paths or windows of a known full-cover solution.
++use super::*;
++use std::collections::BTreeMap;
++use std::fmt;
++
++#[derive(Clone, Copy)]
++pub struct LocalScreenOptions {
++    pub steps: u64,
++    pub total_steps: u64,
++    pub pair_only: bool,
++}
++
++impl Default for LocalScreenOptions {
++    fn default() -> Self {
++        LocalScreenOptions {
++            steps: 200_000,
++            total_steps: 2_000_000,
++            pair_only: false,
++        }
++    }
++}
++
++impl LocalScreenOptions {
++    pub fn from_env() -> Self {
++        let mut opts = Self::default();
++        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
++        if let Some(s) = var("NLGEN_LOCAL_STEPS") {
++            opts.steps = s.parse().expect("NLGEN_LOCAL_STEPS");
++        }
++        if let Some(s) = var("NLGEN_LOCAL_TOTAL_STEPS") {
++            opts.total_steps = s.parse().expect("NLGEN_LOCAL_TOTAL_STEPS");
++        }
++        opts.pair_only = var("NLGEN_LOCAL_PAIR_ONLY").as_deref() == Some("1");
++        opts
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LocalStage {
++    Pair,
++    Hood,
++    None,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct LocalScreenResult {
++    pub stage: LocalStage,
++    pub budget_out: usize,
++    pub steps: u64,
++}
++
++impl LocalScreenResult {
++    pub fn pass(&self) -> bool {
++        self.stage == LocalStage::None
++    }
++}
++
++impl fmt::Display for LocalScreenResult {
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        let stage = match self.stage {
++            LocalStage::Pair => "pair",
++            LocalStage::Hood => "hood",
++            LocalStage::None => "none",
++        };
++        write!(
++            f,
++            "stage={} budget_out={} steps={}",
++            stage, self.budget_out, self.steps
++        )
++    }
++}
++
++// Check the actual edges independently of both the contact test and the DFS.
++// A sub-board answer extends by putting back the unchanged paths on its walls.
++fn valid_alternative(problem: &Grid<Clue>, known: &LinePlacement, answer: &LinePlacement) -> bool {
++    let (h, w) = (problem.height(), problem.width());
++    if answer.height() != h || answer.width() != w || answer.same_edges(known) {
++        return false;
++    }
++    let mut seen = Grid::new(h, w, false);
++    let mut used = 0;
++    let mut clues = Vec::new();
++    for y in 0..h {
++        for x in 0..w {
++            let p = P(y, x);
++            let degree = FOUR_NEIGHBOURS
++                .iter()
++                .filter(|&&d| answer.get_checked(LP::of_vertex(p) + d))
++                .count();
++            let valid = match problem[p] {
++                UNUSED => degree == 0,
++                NO_CLUE => degree == 0 || degree == 2,
++                _ => {
++                    clues.push(p);
++                    degree == 1
++                }
++            };
++            if !valid {
++                return false;
++            }
++            if degree > 0 {
++                used += 1;
++            }
++        }
++    }
++    for start in clues {
++        if seen[start] {
++            continue;
++        }
++        let mut p = start;
++        loop {
++            seen[p] = true;
++            used -= 1;
++            if p != start && problem[p] != NO_CLUE {
++                if problem[p] != problem[start] {
++                    return false;
++                }
++                break;
++            }
++            let next = FOUR_NEIGHBOURS
++                .iter()
++                .map(|&d| (p + d, LP::of_vertex(p) + d))
++                .find(|&(q, e)| answer.get_checked(e) && !seen[q]);
++            match next {
++                Some((q, _)) => p = q,
++                None => return false,
++            }
++        }
++    }
++    used == 0 // Any unvisited edge belongs to a clue-free loop.
++}
++
++fn set_edge(answer: &mut LinePlacement, p: P, q: P, value: bool) {
++    if p.0 == q.0 {
++        answer.set_right(P(p.0, p.1.min(q.1)), value);
++    } else {
++        answer.set_down(P(p.0.min(q.0), p.1), value);
++    }
++}
++
++fn set_path(answer: &mut LinePlacement, path: &[P], value: bool) {
++    for edge in path.windows(2) {
++        set_edge(answer, edge[0], edge[1], value);
++    }
++}
++
++// Coordinates along two ordered paths, not grid coordinates.
++type Contact = [usize; 2];
++
++fn exchange(
++    known: &LinePlacement,
++    paths: [&[P]; 2],
++    contacts: &[Contact],
++) -> Option<LinePlacement> {
++    if contacts.len() < 4 {
++        return None;
++    }
++    let mut spans = [(0, paths[0].len() - 1), (0, paths[1].len() - 1)];
++    let mut ends = [[0, 0]; 4];
++    // Outside each span the path must follow the original wiring. Each
++    // departure/return must touch the strict interior of the other span:
++    // the original paths have no chords and every other cell is occupied.
++    loop {
++        let before = spans;
++        for side in 0..2 {
++            let other = 1 - side;
++            let (lo, hi) = spans[other];
++            let mut available = contacts.iter().filter(|c| lo < c[other] && c[other] < hi);
++            let mut first = *available.next()?;
++            let mut last = first;
++            for &c in available {
++                if c[side] < first[side] {
++                    first = c;
++                }
++                if c[side] > last[side] {
++                    last = c;
++                }
++            }
++            if first[side] + 1 >= last[side] {
++                return None;
++            }
++            spans[side] = (first[side], last[side]);
++            ends[2 * side] = first;
++            ends[2 * side + 1] = last;
++        }
++        if before == spans {
++            break;
++        }
++    }
++
++    // The two outer pieces and the borrowed middle are disjoint. A middle
++    // may be a single cell or run backwards. Equal coverage is allowed.
++    let mut answer = known.clone();
++    for side in 0..2 {
++        let (lo, hi) = spans[side];
++        let from = ends[2 * (1 - side)][side];
++        let to = ends[2 * (1 - side) + 1][side];
++        set_path(&mut answer, &paths[side][lo..=hi], false);
++        set_path(&mut answer, &paths[side][from.min(to)..=from.max(to)], true);
++    }
++    for c in &ends {
++        set_edge(&mut answer, paths[0][c[0]], paths[1][c[1]], true);
++    }
++    Some(answer)
++}
++
++struct Paths {
++    lines: Vec<Vec<P>>,
++    contacts: BTreeMap<(usize, usize), Vec<Contact>>,
++    clues: Grid<Clue>,
++}
++
++impl Paths {
++    fn new(known: &LinePlacement) -> Option<Self> {
++        Self::from_placement(known, true)
++    }
++
++    fn from_placement(known: &LinePlacement, with_contacts: bool) -> Option<Self> {
++        let (h, w) = (known.height(), known.width());
++        let mut lines = Vec::new();
++        let mut index = if with_contacts {
++            Some(Grid::new(h, w, 0))
++        } else {
++            None
++        };
++        let ids = known.extract_chains(|id, p| {
++            let id = id as usize;
++            if lines.len() == id {
++                lines.push(Vec::new());
++            }
++            if let Some(ref mut index) = index {
++                index[p] = lines[id].len();
++            }
++            lines[id].push(p);
++        })?;
++        let mut contacts = BTreeMap::new();
++        let mut clues = Grid::new(h, w, NO_CLUE);
++        for (a, path) in lines.iter().enumerate() {
++            clues[path[0]] = Clue(a as i32 + 1);
++            clues[*path.last().unwrap()] = Clue(a as i32 + 1);
++            if let Some(ref index) = index {
++                for (i, &p) in path.iter().enumerate() {
++                    for &d in &FOUR_NEIGHBOURS {
++                        let q = p + d;
++                        if ids.is_valid_p(q) && ids[q] > a as i32 {
++                            contacts
++                                .entry((a, ids[q] as usize))
++                                .or_insert_with(Vec::new)
++                                .push([i, index[q]]);
++                        }
++                    }
++                }
++            }
++        }
++        Some(Paths {
++            lines,
++            contacts,
++            clues,
++        })
++    }
++
++    fn pair_alternative(&self, known: &LinePlacement) -> bool {
++        self.contacts.iter().any(|(&(a, b), contacts)| {
++            exchange(known, [&self.lines[a], &self.lines[b]], contacts)
++                .map_or(false, |alt| valid_alternative(&self.clues, known, &alt))
++        })
++    }
++
++    fn sub_board(&self, selected: &[bool]) -> (Grid<Clue>, LinePlacement) {
++        let (h, w) = (self.clues.height(), self.clues.width());
++        let mut problem = Grid::new(h, w, UNUSED);
++        let mut known = LinePlacement::new(h, w);
++        for (line, &keep) in self.lines.iter().zip(selected) {
++            if keep {
++                for &p in line {
++                    problem[p] = self.clues[p];
++                }
++                set_path(&mut known, line, true);
++            }
++        }
++        (problem, known)
++    }
++
++    fn neighbourhoods(&self, hops: i32) -> Vec<(usize, Vec<bool>)> {
++        let n = self.lines.len();
++        let mut sets = Vec::new();
++        for i in 0..n {
++            let mut selected = vec![false; n];
++            selected[i] = true;
++            for _ in 0..hops {
++                let prev = selected.clone();
++                for &(a, b) in self.contacts.keys() {
++                    selected[a] |= prev[b];
++                    selected[b] |= prev[a];
++                }
++                if selected == prev {
++                    break;
++                }
++            }
++            if selected.iter().all(|&v| v) {
++                continue; // Leave whole-board searches to the exact solver.
++            }
++            let area = self
++                .lines
++                .iter()
++                .zip(&selected)
++                .filter(|&(_, &keep)| keep)
++                .map(|(line, _)| line.len())
++                .sum();
++            sets.push((area, selected));
++        }
++        sets.sort_unstable();
++        sets.dedup();
++        sets
++    }
++}
++
++fn covered(selected: &[bool], completed: &[Vec<bool>]) -> bool {
++    completed
++        .iter()
++        .any(|set| selected.iter().zip(set).all(|(&want, &have)| !want || have))
++}
++
++impl LocalScreenOptions {
++    fn check_neighbourhoods(
++        &self,
++        paths: &Paths,
++        hops: i32,
++        completed: &mut Vec<Vec<bool>>,
++        result: &mut LocalScreenResult,
++    ) -> LocalStage {
++        for (_, selected) in paths.neighbourhoods(hops) {
++            if covered(&selected, completed) {
++                continue;
++            }
++            let limit = self.steps.min(self.total_steps - result.steps);
++            if limit == 0 {
++                result.budget_out += 1;
++                continue;
++            }
++            let (problem, known) = paths.sub_board(&selected);
++            let (outcome, steps) = solve2_with_budget(&problem, &known, limit);
++            result.steps += steps;
++            match outcome {
++                AlternativeResult::Found(alt) => {
++                    if valid_alternative(&problem, &known, &alt) {
++                        return LocalStage::Hood;
++                    }
++                }
++                AlternativeResult::NoAlternative => completed.push(selected),
++                AlternativeResult::BudgetOut => result.budget_out += 1,
++            }
++        }
++        LocalStage::None
++    }
++
++    // The callback records per-hop timings in nl-gen. Only log-only runs
++    // request additional hops after a rejection. Budgets span the whole board.
++    pub(crate) fn screen<F: FnMut(i32, LocalStage) -> bool>(
++        &self,
++        known: &LinePlacement,
++        hops: i32,
++        mut completed: Vec<Vec<bool>>,
++        mut report: F,
++    ) -> LocalScreenResult {
++        let mut result = LocalScreenResult {
++            stage: LocalStage::None,
++            budget_out: 0,
++            steps: 0,
++        };
++        if hops < 1 {
++            return result;
++        }
++        let paths = match Paths::new(known) {
++            Some(paths) => paths,
++            None => return result, // No valid full wiring, so no proof of an alternative.
++        };
++        for hop in 1..=hops.min(paths.lines.len() as i32) {
++            let stage = if hop == 1 && paths.pair_alternative(known) {
++                LocalStage::Pair
++            } else if self.pair_only {
++                LocalStage::None
++            } else {
++                self.check_neighbourhoods(&paths, hop, &mut completed, &mut result)
++            };
++            if result.pass() {
++                result.stage = stage;
++            }
++            if !report(hop, stage) || self.pair_only {
++                break;
++            }
++        }
++        result
++    }
++}
++
++/// A pass means that no alternative was witnessed, even if some work was
++/// skipped because of the budget. Only the exact test can accept a board.
++pub fn uniqueness_pretest_local(placement: &LinePlacement, hops: i32) -> LocalScreenResult {
++    LocalScreenOptions::from_env().screen(placement, hops, Vec::new(), |_, stage| {
++        stage == LocalStage::None
++    })
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WindowRect {
++    pub origin: P,
++    pub height: i32,
++    pub width: i32,
++}
++
++impl WindowRect {
++    fn mask(&self, h: i32, w: i32) -> Grid<bool> {
++        let mut mask = Grid::new(h, w, false);
++        for y in self.origin.0..self.origin.0 + self.height {
++            for x in self.origin.1..self.origin.1 + self.width {
++                mask[P(y, x)] = true;
++            }
++        }
++        mask
++    }
++
++    fn bounds(mask: &Grid<bool>) -> Option<Self> {
++        let (mut top, mut left) = (mask.height(), mask.width());
++        let (mut bottom, mut right) = (0, 0);
++        for y in 0..mask.height() {
++            for x in 0..mask.width() {
++                if mask[P(y, x)] {
++                    top = top.min(y);
++                    left = left.min(x);
++                    bottom = bottom.max(y + 1);
++                    right = right.max(x + 1);
++                }
++            }
++        }
++        if top >= bottom {
++            return None;
++        }
++        Some(WindowRect {
++            origin: P(top, left),
++            height: bottom - top,
++            width: right - left,
++        })
++    }
++
++    // Solve with the shorter side across the row-scan frontier.
++    fn local(&self, p: P) -> P {
++        let D(y, x) = p - self.origin;
++        if self.width > self.height {
++            P(x, y)
++        } else {
++            P(y, x)
++        }
++    }
++
++    fn original(&self, P(y, x): P) -> P {
++        self.origin
++            + if self.width > self.height {
++                D(x, y)
++            } else {
++                D(y, x)
++            }
++    }
++}
++
++struct WindowProblem {
++    bounds: WindowRect,
++    clues: Grid<Clue>,
++    known: LinePlacement,
++}
++
++impl WindowProblem {
++    // Each run keeps its own pairing, even if the same path re-enters the
++    // mask. Singletons have all their incident lines fixed outside the mask.
++    fn new(paths: &Paths, mask: &Grid<bool>) -> Option<Self> {
++        assert_eq!(mask.height(), paths.clues.height());
++        assert_eq!(mask.width(), paths.clues.width());
++        let bounds = WindowRect::bounds(mask)?;
++        let h = bounds.height.max(bounds.width);
++        let w = bounds.height.min(bounds.width);
++        let mut clues = Grid::new(h, w, UNUSED);
++        let mut known = LinePlacement::new(h, w);
++        let mut label = 0;
++        for path in &paths.lines {
++            for run in path.split(|&p| !mask[p]) {
++                if run.len() < 2 {
++                    continue;
++                }
++                label += 1;
++                let mut prev = bounds.local(run[0]);
++                clues[prev] = Clue(label);
++                for &p in &run[1..] {
++                    let next = bounds.local(p);
++                    set_edge(&mut known, prev, next, true);
++                    clues[next] = NO_CLUE;
++                    prev = next;
++                }
++                clues[prev] = Clue(label);
++            }
++        }
++        Some(WindowProblem {
++            bounds,
++            clues,
++            known,
++        })
++    }
++
++    fn merge(&self, full: &LinePlacement, answer: &LinePlacement) -> LinePlacement {
++        let mut merged = full.clone();
++        // Both ends must belong to a run. This preserves all exterior and
++        // boundary edges, including edges to holes in a non-rectangular mask.
++        for y in 0..self.clues.height() {
++            for x in 0..self.clues.width() {
++                let p = P(y, x);
++                if self.clues[p] == UNUSED {
++                    continue;
++                }
++                for &d in &[D(0, 1), D(1, 0)] {
++                    let q = p + d;
++                    if self.clues.get_or_default_p(q, UNUSED) != UNUSED {
++                        set_edge(
++                            &mut merged,
++                            self.bounds.original(p),
++                            self.bounds.original(q),
++                            answer.get(LP::of_vertex(p) + d),
++                        );
++                    }
++                }
++            }
++        }
++        merged
++    }
++}
++
++#[derive(Debug)]
++pub struct WindowScreenOptions {
++    pub sizes: Vec<(i32, i32)>,
++    pub steps: u64,
++    pub total_steps: u64,
++}
++
++#[derive(Debug, Default)]
++pub struct WindowScreenResult {
++    /// Bounding box in the original board, with zero-based coordinates.
++    pub hit: Option<WindowRect>,
++    /// Includes windows not started because the total budget ran out.
++    pub budget_out: usize,
++    pub steps: u64,
++}
++
++impl WindowScreenResult {
++    pub fn pass(&self) -> bool {
++        self.hit.is_none()
++    }
++
++    fn check_window(&mut self, paths: &Paths, full: &LinePlacement, mask: &Grid<bool>, limit: u64) {
++        let window = match WindowProblem::new(paths, mask) {
++            Some(window) => window,
++            None => return,
++        };
++        let (outcome, steps) = solve2_with_budget(&window.clues, &window.known, limit);
++        self.steps += steps;
++        match outcome {
++            AlternativeResult::Found(alt) => {
++                let merged = window.merge(full, &alt);
++                if valid_alternative(&paths.clues, full, &merged) {
++                    self.hit = Some(window.bounds);
++                }
++            }
++            AlternativeResult::NoAlternative => (),
++            AlternativeResult::BudgetOut => self.budget_out += 1,
++        }
++    }
++}
++
++/// Check one arbitrary set of cells, keeping each path fragment's endpoints
++/// paired. As with the tiled screen, a pass does not prove uniqueness.
++pub fn uniqueness_pretest_window(
++    full: &LinePlacement,
++    mask: &Grid<bool>,
++    step_limit: u64,
++) -> WindowScreenResult {
++    let mut result = WindowScreenResult::default();
++    if let Some(paths) = Paths::from_placement(full, false) {
++        result.check_window(&paths, full, mask, step_limit);
++    }
++    result
++}
++
++impl WindowScreenOptions {
++    fn parse(spec: &str) -> Option<Self> {
++        let mut sizes = Vec::new();
++        for size in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++            let side = |s: &str| {
++                s.trim()
++                    .parse::<i32>()
++                    .ok()
++                    .filter(|&n| n > 0)
++                    .expect("NLGEN_WINDOW: expected positive sizes (e.g. 8,12x30)")
++            };
++            let mut parts = size.split('x');
++            let h = side(parts.next().unwrap());
++            let w = parts.next().map(side).unwrap_or(h);
++            assert!(parts.next().is_none(), "NLGEN_WINDOW: expected HxW");
++            sizes.push((h, w));
++        }
++        if sizes.is_empty() {
++            return None;
++        }
++        Some(WindowScreenOptions {
++            sizes,
++            steps: 200_000,
++            total_steps: 2_000_000,
++        })
++    }
++
++    pub fn from_env() -> Option<Self> {
++        let mut opts = Self::parse(&std::env::var("NLGEN_WINDOW").ok()?)?;
++        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
++        if let Some(s) = var("NLGEN_WINDOW_STEPS") {
++            opts.steps = s.parse().expect("NLGEN_WINDOW_STEPS");
++        }
++        if let Some(s) = var("NLGEN_WINDOW_TOTAL_STEPS") {
++            opts.total_steps = s.parse().expect("NLGEN_WINDOW_TOTAL_STEPS");
++        }
++        Some(opts)
++    }
++
++    fn rectangles(&self, h: i32, w: i32) -> Vec<WindowRect> {
++        fn offsets(length: i32, side: i32) -> Vec<i32> {
++            (0..length - side)
++                .step_by((side / 2).max(1) as usize)
++                .chain(::std::iter::once(length - side))
++                .collect()
++        }
++        let mut sizes: Vec<_> = self
++            .sizes
++            .iter()
++            .map(|&(y, x)| {
++                if y == x && y > h.min(w) {
++                    (h, w)
++                } else {
++                    (h.min(y), w.min(x))
++                }
++            })
++            .collect();
++        // In order of increasing area no later rectangle can be strictly
++        // contained in an earlier one. Coalesce identical tilings up front.
++        sizes.sort_unstable_by_key(|&(y, x)| (y * x, y, x));
++        sizes.dedup();
++        let mut rects = Vec::new();
++        for (height, width) in sizes {
++            let xs = offsets(w, width);
++            for y in offsets(h, height) {
++                for &x in &xs {
++                    rects.push(WindowRect {
++                        origin: P(y, x),
++                        height,
++                        width,
++                    });
++                }
++            }
++        }
++        rects
++    }
++
++    /// A hit requires a verified alternative on the entire board. Exhausting
++    /// either budget leaves the corresponding windows undecided.
++    pub fn screen(&self, full: &LinePlacement) -> WindowScreenResult {
++        let mut result = WindowScreenResult::default();
++        let paths = match Paths::from_placement(full, false) {
++            Some(paths) => paths,
++            None => return result,
++        };
++        let (h, w) = (full.height(), full.width());
++        for rect in self.rectangles(h, w) {
++            let limit = self.steps.min(self.total_steps - result.steps);
++            if limit == 0 {
++                result.budget_out += 1;
++                continue;
++            }
++            result.check_window(&paths, full, &rect.mask(h, w), limit);
++            if !result.pass() {
++                break;
++            }
++        }
++        result
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/numberlink/local/tests.rs b/src/numberlink/local/tests.rs
+new file mode 100644
+index 0000000..e7db96b
+--- /dev/null
++++ b/src/numberlink/local/tests.rs
+@@ -0,0 +1,435 @@
++use super::*;
++use rand::{rngs::StdRng, Rng, SeedableRng};
++use Symmetry;
++
++fn from_rows(rows: &[&str]) -> LinePlacement {
++    let mut p = LinePlacement::new(rows.len() as i32, rows[0].len() as i32);
++    for (y, row) in rows.iter().enumerate() {
++        for (x, label) in row.bytes().enumerate() {
++            let pos = P(y as i32, x as i32);
++            if x > 0 && row.as_bytes()[x - 1] == label {
++                p.set_right(pos - D(0, 1), true);
++            }
++            if y > 0 && rows[y - 1].as_bytes()[x] == label {
++                p.set_down(pos - D(1, 0), true);
++            }
++        }
++    }
++    p
++}
++
++fn sample<F: FnMut(&LinePlacement)>(n: i32, attempts: usize, mut visit: F) {
++    let mut rng = StdRng::seed_from_u64(137_005 + n as u64);
++    let mut generator = PlacementGenerator::new_fast_sym(n, n, 2);
++    let opt = GeneratorOption {
++        chain_threshold: if n < 8 { 1 } else { 3 },
++        endpoint_constraint: None,
++        forbid_adjacent_clue: false,
++        symmetry: Symmetry {
++            dyad: n >= 8,
++            ..Symmetry::none()
++        },
++        clue_limit: Some(n + 1),
++        prioritized_extension: false,
++    };
++    for _ in 0..attempts {
++        if let Some(p) = generator.generate(&opt, &mut rng) {
++            visit(&p);
++        }
++    }
++}
++
++#[test]
++fn pair_exchange_agrees_with_two_path_search() {
++    for n in 4..=7 {
++        let (mut boards, mut pairs, mut alternatives) = (0, 0, 0);
++        sample(n, 400, |p| {
++            boards += 1;
++            let paths = Paths::new(p).unwrap();
++            let mut any = false;
++            for a in 0..paths.lines.len() {
++                for b in a + 1..paths.lines.len() {
++                    pairs += 1;
++                    let mut keep = vec![false; paths.lines.len()];
++                    keep[a] = true;
++                    keep[b] = true;
++                    let (problem, known) = paths.sub_board(&keep);
++                    let ans = solve2(&problem, Some(2), false, true);
++                    let expected = ans.len() >= 2 || ans.found_not_fully_filled;
++                    let found = paths.contacts.get(&(a, b)).and_then(|contacts| {
++                        exchange(p, [&paths.lines[a], &paths.lines[b]], contacts)
++                    });
++                    if let Some(ref witness) = found {
++                        assert!(valid_alternative(&paths.clues, p, witness));
++                        alternatives += 1;
++                        any = true;
++                    }
++                    assert_eq!(
++                        found.is_some(),
++                        expected,
++                        "n={} board={} lines={} and {}: {:?}",
++                        n,
++                        boards,
++                        a,
++                        b,
++                        paths.lines
++                    );
++                    // Check the masked known wiring and the early-stop path as well.
++                    let (result, _) = solve2_with_budget(&problem, &known, ans.n_steps);
++                    match result {
++                        AlternativeResult::Found(alt) => {
++                            assert!(expected && valid_alternative(&problem, &known, &alt));
++                        }
++                        AlternativeResult::NoAlternative => assert!(!expected),
++                        AlternativeResult::BudgetOut => panic!("budget should suffice"),
++                    }
++                }
++            }
++            let opts = LocalScreenOptions {
++                pair_only: true,
++                ..Default::default()
++            };
++            let result = opts.screen(p, 1, vec![], |_, _| true);
++            assert_eq!(result.stage == LocalStage::Pair, any);
++            assert_eq!((result.steps, result.budget_out), (0, 0));
++        });
++        eprintln!(
++            "n={} boards={} pairs={} alternatives={}",
++            n, boards, pairs, alternatives
++        );
++        assert!(boards >= 50 && pairs >= 100);
++        if n >= 5 {
++            assert!(alternatives > 0);
++        }
++    }
++}
++
++#[test]
++fn screen_preserves_exact_unique_boards() {
++    for n in 8..=10 {
++        let (mut unique, mut pair, mut hood) = (0, 0, 0);
++        let mut rng = StdRng::seed_from_u64(15942);
++        sample(n, 250, |p| {
++            let clues = extract_problem(p, &mut rng);
++            let exact = solve2(&clues, Some(2), false, true);
++            let result = LocalScreenOptions::default().screen(p, 1, vec![], |_, _| false);
++            if exact.len() == 1 && !exact.found_not_fully_filled {
++                assert!(exact[0].same_edges(p));
++                assert!(result.pass());
++                assert!(uniqueness_pretest_local(p, 1).pass());
++                unique += 1;
++            } else {
++                pair += usize::from(result.stage == LocalStage::Pair);
++                hood += usize::from(result.stage == LocalStage::Hood);
++            }
++        });
++        eprintln!("n={} unique={} pair={} hood={}", n, unique, pair, hood);
++        assert!(unique >= 20 && pair > 0 && hood > 0);
++    }
++}
++
++#[test]
++fn pair_witness_and_invalid_wirings() {
++    let p = from_rows(&["3333", "2111", "2121", "2221"]);
++    let paths = Paths::new(&p).unwrap();
++    let opts = LocalScreenOptions {
++        steps: 0,
++        total_steps: 0,
++        pair_only: true,
++    };
++    let result = opts.screen(&p, 1, vec![], |_, _| false);
++    assert_eq!(result.stage, LocalStage::Pair);
++    assert_eq!(result.to_string(), "stage=pair budget_out=0 steps=0");
++    // Pick four real contacts that exchange *all* the interior cells.
++    let contacts = [[0, 1], [1, 0], [4, 5], [5, 4]];
++    assert!(contacts.iter().all(|c| paths.contacts[&(1, 2)].contains(c)));
++    let full = exchange(&p, [&paths.lines[1], &paths.lines[2]], &contacts).unwrap();
++    assert!((0..4).all(|y| (0..4).all(|x| !full.isolated(P(y, x)))));
++    assert!(valid_alternative(&paths.clues, &p, &full));
++    assert!(!valid_alternative(&paths.clues, &p, &p));
++    let mut broken = p.clone();
++    broken.set_right(P(0, 1), false);
++    assert!(!valid_alternative(&paths.clues, &p, &broken));
++    let mut mixed = p.clone();
++    mixed.set_right(P(0, 1), false);
++    mixed.set_right(P(1, 1), false);
++    mixed.set_down(P(0, 1), true);
++    mixed.set_down(P(0, 2), true);
++    assert!(!valid_alternative(&paths.clues, &p, &mixed));
++    let mut problem = Grid::new(3, 3, NO_CLUE);
++    problem[P(0, 0)] = Clue(1);
++    problem[P(0, 2)] = Clue(1);
++    let mut looped = LinePlacement::new(3, 3);
++    set_path(&mut looped, &[P(0, 0), P(0, 1), P(0, 2)], true);
++    let straight = looped.clone();
++    set_path(
++        &mut looped,
++        &[P(1, 0), P(1, 1), P(2, 1), P(2, 0), P(1, 0)],
++        true,
++    );
++    assert!(!valid_alternative(&problem, &straight, &looped));
++}
++
++#[test]
++fn budget_and_completed_sets_are_shared_across_hops() {
++    let p = from_rows(&["1111", "2222", "3333", "4444", "5555"]);
++    let paths = Paths::new(&p).unwrap();
++    let areas = paths
++        .neighbourhoods(1)
++        .iter()
++        .map(|s| s.0)
++        .collect::<Vec<_>>();
++    assert_eq!(areas, vec![8, 8, 12, 12, 12]);
++    let opts = LocalScreenOptions {
++        steps: 1,
++        total_steps: 3,
++        pair_only: false,
++    };
++    let result = opts.screen(&p, 2, vec![], |_, _| true);
++    assert!(result.pass());
++    assert_eq!(result.steps, 3);
++    // All five first-hop and four second-hop sets are incomplete, including
++    // the two equal sets repeated after running out of budget in hop one.
++    assert_eq!(result.budget_out, 9);
++    let covered_rows = vec![vec![true, true, true, false, false]];
++    let result = opts.screen(&p, 1, covered_rows, |_, _| true);
++    assert_eq!((result.steps, result.budget_out), (3, 3));
++    let complete = LocalScreenOptions::default().screen(&p, 2, vec![], |_, _| true);
++    assert!(complete.pass());
++    assert_eq!(complete.budget_out, 0);
++    let mut sets = Vec::new();
++    let mut expected = 0;
++    for hop in 1..=2 {
++        for (_, selected) in paths.neighbourhoods(hop) {
++            if !sets.contains(&selected) {
++                let (problem, _) = paths.sub_board(&selected);
++                expected += solve2(&problem, None, false, false).n_steps;
++                sets.push(selected);
++            }
++        }
++    }
++    assert_eq!(sets.len(), 7);
++    assert_eq!(complete.steps, expected);
++}
++
++fn rect(y: i32, x: i32, height: i32, width: i32) -> WindowRect {
++    WindowRect {
++        origin: P(y, x),
++        height,
++        width,
++    }
++}
++
++#[test]
++fn random_windows_and_whole_board_agree_with_exact_search() {
++    let mut rng = StdRng::seed_from_u64(7012345);
++    let mut whole = WindowScreenOptions::parse("99").unwrap();
++    whole.steps = 10_000_000;
++    whole.total_steps = whole.steps;
++    let mut total_hits = 0;
++    for n in 6..=9 {
++        let (mut boards, mut multiple, mut hits) = (0, 0, 0);
++        sample(n, 250, |p| {
++            let problem = extract_problem(p, &mut rng);
++            let exact = solve2(&problem, Some(2), false, true);
++            assert!(exact.len() > 0);
++            let other = exact.len() > 1 || exact.found_not_fully_filled;
++            boards += 1;
++            multiple += usize::from(other);
++            let result = whole.screen(p);
++            assert_eq!(result.budget_out, 0);
++            assert_eq!(!result.pass(), other, "n={} board={}", n, boards);
++            for i in 0..12 {
++                let mut h = rng.gen_range(n / 2, n + 1);
++                let w = rng.gen_range(n / 2, n + 1);
++                if (h, w) == (n, n) {
++                    h -= 1;
++                }
++                let y = rng.gen_range(0, n - h + 1);
++                let x = rng.gen_range(0, n - w + 1);
++                let mut mask = rect(y, x, h, w).mask(n, n);
++                if i >= 8 {
++                    // Also cover holes and disconnected sets of cells.
++                    for _ in 0..h * w / 5 {
++                        mask[P(y + rng.gen_range(0, h), x + rng.gen_range(0, w))] = false;
++                    }
++                }
++                let partial = uniqueness_pretest_window(p, &mask, whole.steps);
++                assert_eq!(partial.budget_out, 0);
++                if !partial.pass() {
++                    assert!(other, "n={} board={} mask={:?}", n, boards, mask);
++                    hits += 1;
++                }
++            }
++        });
++        eprintln!(
++            "n={} whole={} multiple={} partial={} hits={}",
++            n,
++            boards,
++            multiple,
++            boards * 12,
++            hits
++        );
++        assert!(boards >= 50 && multiple > 0 && multiple < boards);
++        total_hits += hits;
++    }
++    assert!(total_hits > 0);
++}
++
++#[test]
++fn windows_preserve_exact_unique_boards_at_every_size() {
++    let mut rng = StdRng::seed_from_u64(15942);
++    for n in 8..=10 {
++        let mut opts = WindowScreenOptions::parse("1").unwrap();
++        opts.sizes = (1..=n).flat_map(|h| (1..=n).map(move |w| (h, w))).collect();
++        let mut unique = 0;
++        sample(n, 250, |p| {
++            let problem = extract_problem(p, &mut rng);
++            let exact = solve2(&problem, Some(2), false, true);
++            if exact.len() == 1 && !exact.found_not_fully_filled {
++                assert!(exact[0].same_edges(p));
++                let result = opts.screen(p);
++                assert!(result.pass(), "n={} {:?}", n, result);
++                assert_eq!(result.budget_out, 0);
++                unique += 1;
++            }
++        });
++        eprintln!(
++            "n={} unique={} windows={}",
++            n,
++            unique,
++            unique * opts.rectangles(n, n).len()
++        );
++        assert!(unique >= 20);
++    }
++}
++
++#[test]
++fn window_keeps_singletons_fixed_and_numbers_each_visit() {
++    let p = from_rows(&["bbccc", "baadd", "aaeff", "ggehh"]);
++    let paths = Paths::new(&p).unwrap();
++    let area = rect(2, 1, 2, 3);
++    let window = WindowProblem::new(&paths, &area.mask(4, 5)).unwrap();
++    // 'a' enters and leaves through two exterior edges. The real endpoints
++    // of 'f', 'g', 'h' each have one exterior edge and no interior edge.
++    for &cell in &[P(2, 1), P(2, 3), P(3, 1), P(3, 3)] {
++        assert!(window.clues[area.local(cell)] == UNUSED);
++        assert!(window.known.isolated(area.local(cell)));
++    }
++    assert!(window.clues[area.local(P(2, 2))] == Clue(1));
++    assert!(window.clues[area.local(P(3, 2))] == Clue(1));
++    assert!(window.merge(&p, &window.known).same_edges(&p));
++
++    let p = from_rows(&["11111", "12221", "13331", "14441", "15551"]);
++    let paths = Paths::new(&p).unwrap();
++    let area = rect(1, 0, 3, 5);
++    let window = WindowProblem::new(&paths, &area.mask(5, 5)).unwrap();
++    let clue = |y, x| window.clues[area.local(P(y, x))];
++    assert!(clue(1, 0).0 > 0 && clue(1, 4).0 > 0);
++    assert!(clue(1, 0) != clue(1, 4));
++    for &x in &[0, 4] {
++        assert!(clue(1, x) == clue(3, x));
++        assert!(clue(2, x) == NO_CLUE);
++    }
++    assert!(window.merge(&p, &window.known).same_edges(&p));
++}
++
++#[test]
++fn window_transposes_and_restores_crossing_edges() {
++    let p = from_rows(&[
++        "33333333333",
++        "22211155555",
++        "44212166666",
++        "88222111111",
++        "99999999999",
++    ]);
++    let paths = Paths::new(&p).unwrap();
++    let area = rect(1, 1, 3, 8);
++    let mask = area.mask(5, 11);
++    let window = WindowProblem::new(&paths, &mask).unwrap();
++    assert_eq!((window.clues.height(), window.clues.width()), (8, 3));
++    assert!(window.merge(&p, &window.known).same_edges(&p));
++    let (outcome, _) = solve2_with_budget(&window.clues, &window.known, 10000);
++    let other = match outcome {
++        AlternativeResult::Found(alt) => window.merge(&p, &alt),
++        _ => panic!("expected a different wiring"),
++    };
++    assert!(valid_alternative(&paths.clues, &p, &other));
++    for y in 0..5 {
++        for x in 0..11 {
++            let a = P(y, x);
++            for &d in &[D(0, 1), D(1, 0)] {
++                if !mask[a] || !mask.get_or_default_p(a + d, false) {
++                    let edge = LP::of_vertex(a) + d;
++                    assert_eq!(p.get_checked(edge), other.get_checked(edge));
++                }
++            }
++        }
++    }
++    let result = uniqueness_pretest_window(&p, &mask, 10000);
++    assert_eq!(result.hit, Some(area));
++}
++
++#[test]
++fn window_tiling_and_independent_budgets() {
++    assert!(WindowScreenOptions::parse(" ").is_none());
++    let opts = WindowScreenOptions::parse("12x30, 5, 3x7, 20, 5, 9").unwrap();
++    let rects = opts.rectangles(8, 10);
++    assert_eq!(rects[0], rect(0, 0, 3, 7));
++    assert_eq!(rects[11], rect(5, 3, 3, 7));
++    assert_eq!(rects[12], rect(0, 0, 5, 5));
++    assert_eq!(rects[23], rect(3, 5, 5, 5));
++    assert_eq!(rects[24], rect(0, 0, 8, 10));
++    assert_eq!(rects.len(), 25);
++
++    let p = from_rows(&["3333", "2111", "2121", "2221"]);
++    let mut opts = WindowScreenOptions::parse("4,3x4").unwrap();
++    let complete = opts.screen(&p);
++    assert_eq!(complete.hit, Some(rect(1, 0, 3, 4)));
++    assert_eq!(complete.budget_out, 0);
++    for &(per_window, total, used) in &[(0, 10, 0), (10, 0, 0), (1, 10, 3), (1, 2, 2)] {
++        opts.steps = per_window;
++        opts.total_steps = total;
++        let result = opts.screen(&p);
++        assert!(result.pass());
++        assert_eq!((result.budget_out, result.steps), (3, used));
++    }
++    opts.steps = 100;
++    opts.total_steps = complete.steps - 1;
++    let result = opts.screen(&p);
++    assert!(result.pass());
++    assert_eq!((result.budget_out, result.steps), (2, opts.total_steps));
++    opts.total_steps += 1;
++    assert_eq!(opts.screen(&p).hit, complete.hit);
++}
++
++#[test]
++fn window_finds_an_alternative_after_local_pass_and_earlier_budget_stop() {
++    let p = from_rows(&[
++        "7777777777",
++        "7000333444",
++        "7033313424",
++        "7031113424",
++        "7011333224",
++        "7014444444",
++        "7014555666",
++        "7011566606",
++        "7055560006",
++        "7000000666",
++    ]);
++    let local = LocalScreenOptions::default().screen(&p, 1, vec![], |_, _| false);
++    assert!(local.pass());
++    assert_eq!(local.budget_out, 0);
++    let exact = solve2(&Paths::new(&p).unwrap().clues, Some(2), false, true);
++    assert!(exact.len() > 1 || exact.found_not_fully_filled);
++
++    // Only the last corner works. A harder earlier corner must not stop it.
++    let last = rect(1, 1, 9, 9);
++    let direct = uniqueness_pretest_window(&p, &last.mask(10, 10), 10_000);
++    assert_eq!(direct.hit, Some(last));
++    let mut opts = WindowScreenOptions::parse("9").unwrap();
++    opts.steps = direct.steps;
++    let result = opts.screen(&p);
++    assert!(result.budget_out > 0);
++    assert_eq!(result.hit, Some(last));
 +}
