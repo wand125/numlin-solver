@@ -26,6 +26,7 @@ case "$request" in
   *'"engine":"dfs"'*) engine=dfs ;;
   *) engine=sat ;;
 esac
+echo "$$" > "$0.pid.$$"
 echo "$$" > "$0.$engine"
 "#;
         fs::write(&script, format!("{header}{behavior}\n")).unwrap();
@@ -44,7 +45,16 @@ echo "$$" > "$0.$engine"
 
     fn assert_reaped(&self) {
         for name in ["worker.dfs", "worker.sat"] {
-            let pid = fs::read_to_string(self.0.join(name)).unwrap();
+            assert!(self.0.join(name).is_file());
+        }
+        let mut workers = 0;
+        for entry in fs::read_dir(&self.0).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_name().to_string_lossy().starts_with("worker.pid.") {
+                continue;
+            }
+            workers += 1;
+            let pid = fs::read_to_string(entry.path()).unwrap();
             let probe = Command::new("kill")
                 .args(["-0", pid.trim()])
                 .stderr(Stdio::null())
@@ -52,6 +62,7 @@ echo "$$" > "$0.$engine"
                 .unwrap();
             assert!(!probe.success(), "worker {pid} survived");
         }
+        assert!(workers >= 2);
     }
 }
 
