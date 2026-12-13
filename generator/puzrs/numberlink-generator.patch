@@ -1,0 +1,1741 @@
+diff --git a/src/cli/nl_generator.rs b/src/cli/nl_generator.rs
+index e0ac75f..2808f9a 100644
+--- a/src/cli/nl_generator.rs
++++ b/src/cli/nl_generator.rs
+@@ -1,6 +1,6 @@
+ use super::*;
+-use rand;
+-use {numberlink, Symmetry, P};
++use rand::{self, Rng, SeedableRng};
++use {numberlink, Grid, Symmetry, P};
+ 
+ use super::getopts::{Matches, Options};
+ use std::io::Write;
+@@ -16,10 +16,18 @@ struct GeneratorOption {
+     symmetry: Symmetry,
+     minimum_path_length: i32,
+     empty_width: i32,
++    min_clue: Option<i32>,
+     max_clue: Option<i32>,
++    min_turn_ratio: Option<f64>,
++    max_long_run: Option<f64>,
+     corner: Option<(i32, i32)>,
+     use_profiler: bool,
+     prioritized_extension: bool,
++    seed: Option<u64>,
++    attempts: Option<u64>,
++    search_stats: bool,
++    fast_sym: bool,
++    turn_bias: bool,
+ }
+ 
+ fn parse_symmetry(s: String) -> Result<Symmetry, CliError> {
+@@ -49,24 +57,66 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
+         .opt_str("s")
+         .map(parse_symmetry)
+         .unwrap_or(Ok(Symmetry::none()))?;
+-    let minimum_path_length =
+-        parse_integer_argument(matches, "minimum-path-length", Some(1), Some(1))?;
+     let empty_width = parse_integer_argument(matches, "empty-width", Some(0), Some(0))?;
+ 
+-    let max_clue = matches
+-        .opt_str("max-clue")
+-        .map(|s| {
+-            s.parse::<i32>()
+-                .map_err(|_| CliError::UnrecognizedArgument("max-clue"))
+-                .and_then(|arg| {
+-                    if arg > 0 {
+-                        Ok(Some(arg))
+-                    } else {
+-                        Err(CliError::UnrecognizedArgument("max-clue"))
+-                    }
+-                })
+-        })
+-        .unwrap_or(Ok(None))?;
++    let clue_bound = |name| {
++        if matches.opt_present(name) {
++            parse_integer_argument(matches, name, None, Some(1)).map(Some)
++        } else {
++            Ok(None)
++        }
++    };
++    let min_clue = clue_bound("min-clue")?;
++    let max_clue = clue_bound("max-clue")?;
++    if let (Some(lo), Some(hi)) = (min_clue, max_clue) {
++        if lo > hi {
++            return Err(CliError::UnrecognizedArgument("min-clue"));
++        }
++    }
++    let ratio = |name, upper: f64| {
++        matches
++            .opt_str(name)
++            .map(|s| {
++                s.parse::<f64>()
++                    .ok()
++                    .filter(|v| v.is_finite() && (0.0..=upper).contains(v))
++                    .ok_or(CliError::UnrecognizedArgument(name))
++            })
++            .transpose()
++    };
++    let min_turn_ratio = ratio("min-turn-ratio", 1.0)?;
++    // A shared bend contributes to each qualifying run.
++    let max_long_run = ratio("max-long-run", f64::INFINITY)?;
++    let fast_sym = matches.opt_present("fast-sym");
++    let turn_bias = matches.opt_present("turn-bias");
++    if turn_bias && !fast_sym {
++        return Err(CliError::UnrecognizedArgument("turn-bias"));
++    }
++    let default_length = match (fast_sym, max_clue) {
++        (true, Some(pairs)) => (i64::from(height) * i64::from(width) / (2 * i64::from(pairs)))
++            .clamp(1, i64::from(i32::MAX)) as i32,
++        _ => 1,
++    };
++    let minimum_path_length = parse_integer_argument(
++        matches,
++        "minimum-path-length",
++        Some(default_length),
++        Some(1),
++    )?;
++    let unsigned = |name| {
++        matches
++            .opt_str(name)
++            .map(|s| {
++                s.parse::<u64>()
++                    .map_err(|_| CliError::UnrecognizedArgument(name))
++            })
++            .transpose()
++    };
++    let seed = unsigned("seed")?;
++    let attempts = unsigned("attempts")?;
++    if attempts == Some(0) {
++        return Err(CliError::UnrecognizedArgument("attempts"));
++    }
+     let use_profiler = matches.opt_present("use-profiler");
+     let prioritized_extension = matches.opt_present("prioritized-extension");
+     let corner = match matches.opt_str("corner") {
+@@ -96,139 +146,288 @@ fn parse_options(matches: &Matches) -> Result<GeneratorOption, CliError> {
+         symmetry,
+         minimum_path_length,
+         empty_width,
++        min_clue,
+         max_clue,
++        min_turn_ratio,
++        max_long_run,
+         corner,
+         use_profiler,
+         prioritized_extension,
++        seed,
++        attempts,
++        search_stats: matches.opt_present("search-stats"),
++        fast_sym,
++        turn_bias,
+     })
+ }
+ 
+-fn run_generator(opts: GeneratorOption) -> Result<(), CliError> {
+-    let height = opts.height;
+-    let width = opts.width;
+-    let mut ths = vec![];
+-    let gen_probs = Arc::new(Mutex::new(0i64));
+-
+-    // profiling
+-    let use_profiler = opts.use_profiler;
+-    let cost_generator = Arc::new(Mutex::new(0.0f64));
+-    let cost_pretest = Arc::new(Mutex::new(0.0f64));
+-    let cost_exact_test = Arc::new(Mutex::new(0.0f64));
+-
+-    for _ in 0..opts.jobs {
+-        let gen_probs = gen_probs.clone();
+-        let cost_generator = cost_generator.clone();
+-        let cost_pretest = cost_pretest.clone();
+-        let cost_exact_test = cost_exact_test.clone();
+-
+-        let opts = opts;
++enum Attempt {
++    NoPlacement,
++    OutsideRange,
++    Monotone,
++    PretestFailed,
++    ExactTestFailed,
++    Accepted(Grid<numberlink::Clue>),
++}
+ 
+-        ths.push(thread::spawn(move || {
+-            let start = Instant::now();
++#[derive(Default)]
++struct Timers {
++    generator: Mutex<f64>,
++    pretest: Mutex<f64>,
++    exact: Mutex<f64>,
++}
+ 
+-            let mut generator = numberlink::PlacementGenerator::new(height, width);
++impl Timers {
++    fn report(&self) {
++        let g = *self.generator.lock().unwrap();
++        let p = *self.pretest.lock().unwrap();
++        let e = *self.exact.lock().unwrap();
++        let total = g + p + e;
++        if total > 0.0 {
++            eprintln!("Generator: {:.3}[s] ({:.2}%) / Pretest: {:.3}[s] ({:.2}%) / Exact test: {:.3}[s] ({:.2}%)",
++                g, 100.0 * g / total, p, 100.0 * p / total, e, 100.0 * e / total);
++        }
++    }
++}
+ 
+-            let mut rng = rand::thread_rng();
+-            loop {
+-                let end = numberlink::generate_endpoint_constraint(
+-                    height,
+-                    width,
+-                    opts.empty_width,
+-                    opts.corner,
+-                    opts.symmetry,
+-                    &mut rng,
+-                );
+-                let opt = numberlink::GeneratorOption {
+-                    chain_threshold: opts.minimum_path_length,
+-                    endpoint_constraint: Some(&end),
+-                    forbid_adjacent_clue: opts.no_adjacent_clues,
+-                    symmetry: opts.symmetry,
+-                    clue_limit: opts.max_clue,
+-                    prioritized_extension: opts.prioritized_extension,
+-                };
++fn in_clue_range(
++    placement: &numberlink::LinePlacement,
++    min: Option<i32>,
++    max: Option<i32>,
++) -> bool {
++    if min.is_none() && max.is_none() {
++        return true;
++    }
++    let pairs = (0..placement.height())
++        .flat_map(|y| (0..placement.width()).map(move |x| P(y, x)))
++        .filter(|&p| placement.is_endpoint(p))
++        .count() as i32
++        / 2;
++    min.map_or(true, |lo| lo <= pairs) && max.map_or(true, |hi| pairs <= hi)
++}
+ 
+-                let placement = run_timed!(
+-                    cost_generator,
+-                    use_profiler,
+-                    generator.generate(&opt, &mut rng)
+-                );
+-                if let Some(placement) = placement {
+-                    // pretest
+-                    let pretest_res = run_timed!(
+-                        cost_pretest,
+-                        use_profiler,
+-                        numberlink::uniqueness_pretest(&placement)
+-                    );
+-                    if !pretest_res {
+-                        continue;
+-                    }
++fn generate_one<R: Rng>(
++    opts: &GeneratorOption,
++    generator: &mut numberlink::PlacementGenerator,
++    rng: &mut R,
++    search: Option<&mut numberlink::SearchStats>,
++    timers: &Timers,
++) -> Attempt {
++    let end = numberlink::generate_endpoint_constraint(
++        opts.height,
++        opts.width,
++        opts.empty_width,
++        opts.corner,
++        opts.symmetry,
++        rng,
++    );
++    let opt = numberlink::GeneratorOption {
++        chain_threshold: opts.minimum_path_length,
++        endpoint_constraint: Some(&end),
++        forbid_adjacent_clue: opts.no_adjacent_clues,
++        symmetry: opts.symmetry,
++        clue_limit: opts.max_clue,
++        prioritized_extension: opts.prioritized_extension,
++    };
++    let Timers {
++        generator: ref gen_time,
++        pretest: ref pre_time,
++        exact: ref exact_time,
++    } = *timers;
++    let profile = opts.use_profiler;
++    let placement = match run_timed!(
++        gen_time,
++        profile,
++        generator.generate_profiled(&opt, rng, search)
++    ) {
++        Some(p) => p,
++        None => return Attempt::NoPlacement,
++    };
++    if !in_clue_range(&placement, opts.min_clue, opts.max_clue) {
++        return Attempt::OutsideRange;
++    }
++    if opts.min_turn_ratio.is_some() || opts.max_long_run.is_some() {
++        let (turns, long_runs) = placement.shape_ratios();
++        if opts.min_turn_ratio.map_or(false, |min| turns < min)
++            || opts.max_long_run.map_or(false, |max| long_runs > max)
++        {
++            return Attempt::Monotone;
++        }
++    }
++    if !run_timed!(
++        pre_time,
++        profile,
++        numberlink::uniqueness_pretest(&placement)
++    ) {
++        return Attempt::PretestFailed;
++    }
++    let problem = numberlink::extract_problem(&placement, rng);
++    let ans = run_timed!(
++        exact_time,
++        profile,
++        numberlink::solve2(&problem, Some(2), false, true)
++    );
++    if ans.len() == 1 && !ans.found_not_fully_filled {
++        Attempt::Accepted(problem)
++    } else {
++        Attempt::ExactTestFailed
++    }
++}
+ 
+-                    let problem = numberlink::extract_problem(&placement, &mut rng);
+-                    //eprintln!("start solving");
++#[derive(Default)]
++struct Counts {
++    attempts: u64,
++    none: u64,
++    outside_range: u64,
++    monotone: u64,
++    pretest_fail: u64,
++    solve_fail: u64,
++    ok: u64,
++    search: numberlink::SearchStats,
++}
+ 
+-                    let ans = run_timed!(
+-                        cost_exact_test,
+-                        use_profiler,
+-                        numberlink::solve2(&problem, Some(2), false, true)
+-                    );
++impl Counts {
++    fn report(&self, opts: &GeneratorOption) {
++        eprintln!(
++            "count gen={} none={} pretest_fail={} solve_fail={} ok={} outside_range={} monotone={}",
++            self.attempts,
++            self.none,
++            self.pretest_fail,
++            self.solve_fail,
++            self.ok,
++            self.outside_range,
++            self.monotone
++        );
++        if opts.search_stats {
++            let s = &self.search;
++            eprintln!("search expansions={} invalid_children={} invalid_parents={} mirror_conflicts={} forbid_calls={} forbid_failures={} budget_exhausted={}",
++                s.expansions, s.invalid_children, s.invalid_parents, s.mirror_failures.values().sum::<u64>(), s.forbid_calls, s.forbid_failures, s.budget_exhausted);
++            eprintln!("mirror_by_rule={:?}", s.mirror_failures);
++            eprintln!(
++                "failures={:?}\n{}={:?}",
++                s.failures,
++                if opts.fast_sym {
++                    "failed_max_depth"
++                } else {
++                    "extinct_at"
++                },
++                s.failure_depths
++            );
++        }
++    }
++}
+ 
+-                    if ans.len() == 1 && !ans.found_not_fully_filled {
+-                        let stdin = io::stdout();
+-                        let handle = &mut stdin.lock();
++fn write_problem(problem: &Grid<numberlink::Clue>) {
++    let stdout = io::stdout();
++    let mut out = stdout.lock();
++    writeln!(out, "{} {}", problem.height(), problem.width()).unwrap();
++    for y in 0..problem.height() {
++        for x in 0..problem.width() {
++            if x > 0 {
++                write!(out, " ").unwrap();
++            }
++            let numberlink::Clue(c) = problem[P(y, x)];
++            if c > 0 {
++                write!(out, "{}", c).unwrap();
++            } else {
++                write!(out, ".").unwrap();
++            }
++        }
++        writeln!(out).unwrap();
++    }
++    writeln!(out).unwrap();
++}
+ 
+-                        let end = start.elapsed();
+-                        let cost_time =
+-                            (end.as_secs() as f64 + end.subsec_nanos() as f64 / 1e9f64) / 60f64;
+-                        let mut cnt = gen_probs.lock().unwrap();
+-                        *cnt += 1;
++fn run_generator(opts: GeneratorOption) -> Result<(), CliError> {
++    let counts = Arc::new(Mutex::new(Counts::default()));
++    let timers = Arc::new(Timers::default());
++    let periodic = std::env::var_os("NLGEN_COUNT").is_some() || opts.search_stats;
++    let start = Instant::now();
++    let mut ths = vec![];
++    for worker in 0..opts.jobs {
++        let counts = counts.clone();
++        let timers = timers.clone();
++        ths.push(thread::spawn(move || {
++            let mut generator = if opts.fast_sym {
++                numberlink::PlacementGenerator::new_fast_sym(
++                    opts.height,
++                    opts.width,
++                    opts.min_clue.unwrap_or(1),
++                )
++            } else {
++                numberlink::PlacementGenerator::new(opts.height, opts.width)
++            };
++            generator.set_turn_bias(opts.turn_bias);
++            let mut rng = rand::thread_rng();
++            for id in (worker as u64..opts.attempts.unwrap_or(u64::MAX)).step_by(opts.jobs as usize)
++            {
++                let mut stats = numberlink::SearchStats::default();
++                let search = if opts.search_stats {
++                    Some(&mut stats)
++                } else {
++                    None
++                };
++                let result = if let Some(seed) = opts.seed {
++                    let mut rng = rand::rngs::StdRng::seed_from_u64(seed.wrapping_add(id));
++                    generate_one(&opts, &mut generator, &mut rng, search, &timers)
++                } else {
++                    generate_one(&opts, &mut generator, &mut rng, search, &timers)
++                };
++                let mut c = counts.lock().unwrap();
++                c.attempts += 1;
++                if opts.search_stats {
++                    c.search.merge(&stats);
++                }
++                match result {
++                    Attempt::NoPlacement => c.none += 1,
++                    Attempt::OutsideRange => c.outside_range += 1,
++                    Attempt::Monotone => c.monotone += 1,
++                    Attempt::PretestFailed => c.pretest_fail += 1,
++                    Attempt::ExactTestFailed => c.solve_fail += 1,
++                    Attempt::Accepted(problem) => {
++                        c.ok += 1;
++                        let minutes = start.elapsed().as_secs_f64() / 60.0;
+                         eprintln!(
+                             "{} problem(s) in {:.3}[min] ({:.3} [prob/min])",
+-                            *cnt,
+-                            cost_time,
+-                            (*cnt) as f64 / cost_time
++                            c.ok,
++                            minutes,
++                            c.ok as f64 / minutes
+                         );
+-                        if use_profiler {
+-                            let cost_generator = *(cost_generator.lock().unwrap());
+-                            let cost_pretest = *(cost_pretest.lock().unwrap());
+-                            let cost_exact_test = *(cost_exact_test.lock().unwrap());
+-                            let cost_total = cost_generator + cost_pretest + cost_exact_test;
+-
+-                            eprintln!("Generator: {:.3}[s] ({:.2}%) / Pretest: {:.3}[s] ({:.2}%) / Exact test: {:.3}[s] ({:.2}%)",
+-                                      cost_generator, cost_generator / cost_total * 100.0f64,
+-                                      cost_pretest, cost_pretest / cost_total * 100.0f64,
+-                                      cost_exact_test, cost_exact_test / cost_total * 100.0f64);
++                        if let Some(seed) = opts.seed {
++                            eprintln!("attempt={} seed={}", id + 1, seed.wrapping_add(id));
+                         }
+-
+-                        writeln!(handle, "{} {}", height, width).unwrap();
+-                        for y in 0..height {
+-                            for x in 0..width {
+-                                let numberlink::Clue(c) = problem[P(y, x)];
+-                                if c >= 1 {
+-                                    write!(
+-                                        handle,
+-                                        "{}{}",
+-                                        c,
+-                                        if x == width - 1 { '\n' } else { ' ' }
+-                                    ).unwrap();
+-                                } else {
+-                                    write!(handle, ".{}", if x == width - 1 { '\n' } else { ' ' })
+-                                        .unwrap();
+-                                }
+-                            }
++                        if opts.use_profiler && opts.attempts.is_none() {
++                            timers.report();
+                         }
+-                        writeln!(handle).unwrap();
++                        write_problem(&problem);
+                     }
+                 }
++                if periodic && c.attempts % 200 == 0 {
++                    c.report(&opts);
++                }
+             }
+         }));
+     }
+     for th in ths {
+         th.join().unwrap();
+     }
++    if opts.attempts.is_some() {
++        let secs = start.elapsed().as_secs_f64();
++        let c = counts.lock().unwrap();
++        c.report(&opts);
++        if opts.use_profiler {
++            timers.report();
++        }
++        eprintln!(
++            "elapsed_s={:.3} ok_per_worker_min={:.3}",
++            secs,
++            60.0 * c.ok as f64 / (secs * opts.jobs as f64)
++        );
++    }
+     Ok(())
+ }
+ 
+-pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliError> {
++fn generator_options() -> Options {
+     let mut options = Options::new();
+     options.optflag("", "help", "Show this help menu");
+     options.optopt("h", "height", "Height of desired problems", "10");
+@@ -254,7 +453,43 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+         "Put one clue within specified range from each corner",
+         "1,3",
+     );
+-    options.optopt("x", "max-clue", "Maximum value of clues", "10");
++    options.optopt(
++        "",
++        "min-clue",
++        "Minimum number of clue pairs (inclusive)",
++        "16",
++    );
++    options.optopt(
++        "x",
++        "max-clue",
++        "Maximum number of clue pairs (inclusive)",
++        "20",
++    );
++    options.optopt("", "seed", "Seed for the first attempt", "N");
++    options.optopt(
++        "",
++        "min-turn-ratio",
++        "Minimum fraction of occupied cells that turn (0 to 1, inclusive)",
++        "F",
++    );
++    options.optopt("", "max-long-run", "Maximum long-run cells per occupied cell (inclusive, F >= 0). Runs of ceil(width/2) cells or more include both ends.", "F");
++    options.optopt(
++        "",
++        "attempts",
++        "Stop after N attempts across all workers",
++        "N",
++    );
++    options.optflag(
++        "",
++        "search-stats",
++        "Report rejection rules and depths of failed searches",
++    );
++    options.optflag("", "fast-sym", "Search for sparse symmetric placements. With --max-clue, -m defaults to max(1, area / (2 * max-clue)).");
++    options.optflag(
++        "",
++        "turn-bias",
++        "Refill parts of a complete --fast-sym placement to favor bends and shorter runs",
++    );
+     options.optflag("p", "use-profiler", "Enable profiler");
+     options.optflag(
+         "r",
+@@ -262,6 +497,11 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+         "Use prioritized extension in generator",
+     );
+ 
++    options
++}
++
++pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliError> {
++    let options = generator_options();
+     let matches = options.parse(&args[..])?;
+ 
+     if matches.opt_present("help") {
+@@ -273,3 +513,66 @@ pub fn nl_generator_frontend(args: &[String], program: &str) -> Result<(), CliEr
+     let opts = parse_options(&matches)?;
+     run_generator(opts)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn parse(args: &str) -> Result<GeneratorOption, CliError> {
++        let matches = generator_options().parse(args.split_whitespace())?;
++        parse_options(&matches)
++    }
++
++    #[test]
++    fn clue_range_and_fast_defaults() {
++        let opts = parse("-h 20 -w 20 --max-clue 20").unwrap();
++        assert_eq!(opts.minimum_path_length, 1);
++        assert!(!opts.fast_sym);
++        let opts = parse("-h 20 -w 20 --fast-sym --min-clue 16 --max-clue 20").unwrap();
++        assert_eq!(opts.minimum_path_length, 10);
++        assert_eq!(
++            parse("-h 20 -w 20 --fast-sym --max-clue 20 -m 1")
++                .unwrap()
++                .minimum_path_length,
++            1
++        );
++        assert!(parse("-h 20 -w 20 --min-clue 21 --max-clue 20").is_err());
++        assert!(parse("-h 20 -w 20 --min-clue 0").is_err());
++
++        let mut placement = numberlink::LinePlacement::new(2, 3);
++        for y in 0..2 {
++            placement.set_right(P(y, 0), true);
++            placement.set_right(P(y, 1), true);
++        }
++        assert!(in_clue_range(&placement, Some(2), Some(2)));
++        assert!(!in_clue_range(&placement, Some(3), None));
++        assert!(!in_clue_range(&placement, None, Some(1)));
++    }
++
++    #[test]
++    fn parse_shape_options() {
++        let plain = parse("-h 6 -w 6 --fast-sym").unwrap();
++        assert_eq!((plain.min_turn_ratio, plain.max_long_run), (None, None));
++        assert!(!plain.turn_bias);
++        let opts = parse("-h 6 -w 6 --min-turn-ratio 0 --max-long-run 1").unwrap();
++        assert_eq!(
++            (opts.min_turn_ratio, opts.max_long_run),
++            (Some(0.0), Some(1.0))
++        );
++        assert!(parse("-h 6 -w 6 --fast-sym --turn-bias").unwrap().turn_bias);
++        assert_eq!(
++            parse("-h 4 -w 7 --max-long-run 1.2").unwrap().max_long_run,
++            Some(1.2)
++        );
++        assert!(parse("-h 6 -w 6 --turn-bias").is_err());
++        for flags in &[
++            "--min-turn-ratio NaN",
++            "--max-long-run inf",
++            "--min-turn-ratio -0.1",
++            "--min-turn-ratio 1.01",
++            "--max-long-run -0.1",
++        ] {
++            assert!(parse(&format!("-h 6 -w 6 {}", flags)).is_err());
++        }
++    }
++}
+diff --git a/src/numberlink/generator.rs b/src/numberlink/generator.rs
+index 2888f6f..89f3924 100644
+--- a/src/numberlink/generator.rs
++++ b/src/numberlink/generator.rs
+@@ -4,6 +4,7 @@ use super::*;
+ extern crate rand;
+ 
+ use rand::Rng;
++use std::collections::{BTreeMap, VecDeque};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Endpoint {
+@@ -79,11 +80,73 @@ pub fn generate_endpoint_constraint<R: Rng>(
+ /// - `Corner(e, f)`: both `e` and `f` must be `Line` to make a corner.
+ /// - `Endpoint(e, f)`: `e` must be `Line` but `f` must be `Blank` to make an endpoint.
+ /// - `Extend(e)`: `e` must be `Line` to extend an existing chain.
++/// - `ForceEndpoint(p)`: the degree of `p` must be one.
+ #[derive(Clone, Copy)]
+ enum FieldUpdate {
+     Corner(LP, LP),
+     Endpoint(LP, LP),
+     Extend(LP),
++    ForceEndpoint(P),
++}
++
++/// First contradiction seen during propagation or subsequent placement checks.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum SearchFailure {
++    EdgeConflict,
++    Loop,
++    IsolatedCell,
++    Branch,
++    OuterEndpoint,
++    ProhibitedEndpoint,
++    ForcedEndpoint,
++    EndpointConflict,
++    Mirror,
++    ShortChain,
++    ClueLimit,
++    TooFewPossibleEndpoints,
++    CrossingTarget,
++    Entangled,
++    LineSymmetry,
++    InvalidPlacement,
++}
++
++#[derive(Default)]
++pub struct SearchStats {
++    pub expansions: u64,
++    pub invalid_children: u64,
++    pub invalid_parents: u64,
++    pub forbid_calls: u64,
++    pub forbid_failures: u64,
++    pub mirror_failures: BTreeMap<SearchFailure, u64>,
++    pub budget_exhausted: u64,
++    pub failures: BTreeMap<SearchFailure, u64>,
++    pub failure_depths: BTreeMap<usize, u64>,
++}
++
++impl SearchStats {
++    fn record_failure(&mut self, field: &AnswerField, reason: SearchFailure) {
++        *self.failures.entry(reason).or_default() += 1;
++        if field.failed_on_mirror() {
++            *self.mirror_failures.entry(reason).or_default() += 1;
++        }
++    }
++    pub fn merge(&mut self, other: &SearchStats) {
++        self.expansions += other.expansions;
++        self.invalid_children += other.invalid_children;
++        self.invalid_parents += other.invalid_parents;
++        self.forbid_calls += other.forbid_calls;
++        self.forbid_failures += other.forbid_failures;
++        self.budget_exhausted += other.budget_exhausted;
++        for (&reason, &count) in &other.failures {
++            *self.failures.entry(reason).or_default() += count;
++        }
++        for (&reason, &count) in &other.mirror_failures {
++            *self.mirror_failures.entry(reason).or_default() += count;
++        }
++        for (&depth, &count) in &other.failure_depths {
++            *self.failure_depths.entry(depth).or_default() += count;
++        }
++    }
+ }
+ 
+ pub struct PlacementGenerator {
+@@ -93,10 +156,23 @@ pub struct PlacementGenerator {
+     height: i32,
+     width: i32,
+     beam_width: usize,
++    fast_min_clue: Option<i32>,
++    turn_bias: bool,
+ }
+ 
+ impl PlacementGenerator {
+     pub fn new(height: i32, width: i32) -> PlacementGenerator {
++        Self::with_mode(height, width, None)
++    }
++    /// Search near the requested clue range using bounded local backtracking.
++    pub fn new_fast_sym(height: i32, width: i32, min_clue: i32) -> PlacementGenerator {
++        Self::with_mode(height, width, Some(min_clue))
++    }
++    /// Search for more bends by reopening portions of a complete fast placement.
++    pub fn set_turn_bias(&mut self, enabled: bool) {
++        self.turn_bias = enabled;
++    }
++    fn with_mode(height: i32, width: i32, fast_min_clue: Option<i32>) -> PlacementGenerator {
+         let template = AnswerField::new(
+             height,
+             width,
+@@ -111,23 +187,39 @@ impl PlacementGenerator {
+         );
+         let beam_width = 100;
+         PlacementGenerator {
+-            pool: vec![template; beam_width * 2 + 1],
++            pool: vec![
++                template;
++                if fast_min_clue.is_some() {
++                    1
++                } else {
++                    beam_width * 2 + 1
++                }
++            ],
+             active_fields: Vec::with_capacity(beam_width),
+             next_fields: Vec::with_capacity(beam_width),
+             height,
+             width,
+             beam_width,
++            fast_min_clue,
++            turn_bias: false,
+         }
+     }
+     pub fn generate<R: Rng>(
+         &mut self,
+         opt: &GeneratorOption,
+         rng: &mut R,
++    ) -> Option<LinePlacement> {
++        self.generate_profiled(opt, rng, None)
++    }
++    pub fn generate_profiled<R: Rng>(
++        &mut self,
++        opt: &GeneratorOption,
++        rng: &mut R,
++        mut stats: Option<&mut SearchStats>,
+     ) -> Option<LinePlacement> {
+         let beam_width = self.beam_width;
+         let height = self.height;
+         let width = self.width;
+-        let fields = &mut self.active_fields;
+ 
+         let symmetry = Symmetry {
+             dyad: opt.symmetry.dyad || opt.symmetry.tetrad,
+@@ -167,20 +259,66 @@ impl PlacementGenerator {
+             ..*opt
+         };
+ 
+-        let template = AnswerField::new(height, width, &opt);
++        let mut template = AnswerField::new(height, width, &opt);
+ 
+         let mut field_base = self.pool.pop().unwrap();
+         field_base.copy_from(&template);
+ 
++        let guide_crossings = self.fast_min_clue.is_some()
++            && std::env::var_os("NLGEN_NO_CROSS").is_none()
++            && opt.symmetry.dyad
++            && !opt.symmetry.tetrad
++            && !opt.symmetry.horizontal
++            && !opt.symmetry.vertical
++            && width >= 10
++            && height >= 6
++            && field_base.endpoint_forced_cells() == 0;
++        if guide_crossings {
++            let pairs = height.min(opt.clue_limit.unwrap_or(height));
++            field_base.target_crossings((i64::from(pairs) * 4 / 5) as i32);
++        }
+         field_base.inspect_all();
+ 
+-        fields.push(field_base);
+-
+-        loop {
+-            if fields.len() == 0 {
+-                break;
++        if let Some(min_clue) = self.fast_min_clue {
++            if guide_crossings {
++                // Seed some rows independently. Only endpoint constraints are mirrored.
++                for y in 0..height {
++                    if rng.gen_range(0, 3) == 0 {
++                        continue;
++                    }
++                    let left = width / 2 - rng.gen_range(1, width / 4 + 1);
++                    let right = width / 2 + rng.gen_range(0, width / 4);
++                    for x in left..right {
++                        field_base.decide(LP(y * 2, x * 2 + 1), Edge::Line);
++                    }
++                    if field_base.is_invalid() {
++                        break;
++                    }
++                }
+             }
+-
++            let placement =
++                self.backtrack(field_base, &opt, min_clue, false, rng, stats.as_deref_mut())?;
++            if self.turn_bias && height > 1 && width > 1 {
++                // Keep the cut useful for solve2, but release all the horizontal
++                // seed segments that fall inside each reopened region.
++                if guide_crossings {
++                    let pairs = height.min(opt.clue_limit.unwrap_or(height));
++                    template.target_crossings((i64::from(pairs) * 9 / 10) as i32);
++                }
++                template.inspect_all();
++                return Some(self.refine_turns(placement, &template, &opt, min_clue, rng, stats));
++            }
++            return Some(placement);
++        }
++        let root_dead = field_base.is_invalid() || !field_base.has_seed();
++        if let (Some(s), Some(reason)) = (stats.as_mut(), field_base.failure()) {
++            s.record_failure(&field_base, reason);
++        }
++        let fields = &mut self.active_fields;
++        fields.push(field_base);
++        let mut depth = 0;
++        while !fields.is_empty() {
++            depth += 1;
+             let fields_next = &mut self.next_fields;
+             'outer: for _ in 0..(5 * fields.len()) {
+                 if fields_next.len() >= beam_width || fields.len() == 0 {
+@@ -197,8 +335,8 @@ impl PlacementGenerator {
+                 let mut field = self.pool.pop().unwrap();
+                 field.copy_from(&fields[id]);
+ 
+-                if !field.has_seed() {
+-                    continue;
++                if let Some(s) = stats.as_mut() {
++                    s.expansions += 1;
+                 }
+                 let cd = if opt.prioritized_extension {
+                     field.best_seed(5, rng)
+@@ -208,13 +346,21 @@ impl PlacementGenerator {
+ 
+                 let update = PlacementGenerator::choose_update(&field, cd, rng);
+                 PlacementGenerator::apply_update(&mut field, update);
+-                PlacementGenerator::check_invalidity(&mut field, &opt);
++                PlacementGenerator::check_invalidity(&mut field, &opt, None, &mut stats);
+ 
+-                if field.is_invalid() {
++                if let Some(reason) = field.failure() {
++                    if let Some(s) = stats.as_mut() {
++                        s.invalid_children += 1;
++                        s.record_failure(&field, reason);
++                    }
+                     self.pool.push(field);
+                     PlacementGenerator::deny_update(&mut fields[id], cd, update);
+-                    PlacementGenerator::check_invalidity(&mut fields[id], &opt);
+-                    if fields[id].is_invalid() {
++                    PlacementGenerator::check_invalidity(&mut fields[id], &opt, None, &mut stats);
++                    if let Some(reason) = fields[id].failure() {
++                        if let Some(s) = stats.as_mut() {
++                            s.invalid_parents += 1;
++                            s.record_failure(&fields[id], reason);
++                        }
+                         self.pool.push(fields.swap_remove(id));
+                     }
+                     continue;
+@@ -222,6 +368,12 @@ impl PlacementGenerator {
+ 
+                 if !field.has_seed() {
+                     if !check_answer_validity(&field) {
++                        if let Some(s) = stats.as_mut() {
++                            s.invalid_children += 1;
++                            *s.failures
++                                .entry(SearchFailure::InvalidPlacement)
++                                .or_default() += 1;
++                        }
+                         self.pool.push(field);
+                         continue 'outer;
+                     }
+@@ -250,8 +402,207 @@ impl PlacementGenerator {
+ 
+             ::std::mem::swap(fields, fields_next);
+         }
++        if let Some(s) = stats {
++            *s.failure_depths
++                .entry(if root_dead { 0 } else { depth })
++                .or_default() += 1;
++        }
+         None
+     }
++    fn refine_turns<R: Rng>(
++        &mut self,
++        mut best: LinePlacement,
++        template: &AnswerField,
++        opt: &GeneratorOption,
++        min_clue: i32,
++        rng: &mut R,
++        mut stats: Option<&mut SearchStats>,
++    ) -> LinePlacement {
++        const ROUNDS: usize = 160;
++        let (height, width) = (self.height, self.width);
++        let score = |p: &LinePlacement| {
++            let (turns, long_runs) = p.shape_ratios();
++            2.0 * turns - long_runs
++        };
++        let span = |size: i32, rng: &mut R| rng.gen_range((size / 5).max(1), (size / 2).max(1) + 1);
++        let mut best_score = score(&best);
++        for _ in 0..ROUNDS {
++            let (rows, cols) = match rng.gen_range(0, 3) {
++                0 => (span(height, rng), width),
++                1 => (height, span(width, rng)),
++                _ => (span(height, rng), span(width, rng)),
++            };
++            let top = rng.gen_range(0, height - rows + 1);
++            let left = rng.gen_range(0, width - cols + 1);
++            let inside = |P(y, x): P| top <= y && y < top + rows && left <= x && x < left + cols;
++            // Reopen the rotated partner too so that symmetric endpoints can move.
++            let open = |p: P| {
++                inside(p) || (opt.symmetry.dyad && inside(P(height - 1 - p.0, width - 1 - p.1)))
++            };
++            let mut field = self.pool.pop().unwrap();
++            field.copy_from(template);
++            'exterior: for y in 0..height {
++                for x in 0..width {
++                    let p = P(y, x);
++                    if open(p) {
++                        continue;
++                    }
++                    for &d in &[D(0, 1), D(1, 0)] {
++                        let q = p + d;
++                        if q.0 >= height || q.1 >= width || open(q) {
++                            continue;
++                        }
++                        let edge = LP::of_vertex(p) + d;
++                        let state = if best.get(edge) {
++                            Edge::Line
++                        } else {
++                            Edge::Blank
++                        };
++                        if field.get_edge(edge) != state {
++                            field.decide(edge, state);
++                            if field.is_invalid() {
++                                break 'exterior;
++                            }
++                        }
++                    }
++                }
++            }
++            if let Some(candidate) =
++                self.backtrack(field, opt, min_clue, true, rng, stats.as_deref_mut())
++            {
++                let candidate_score = score(&candidate);
++                if candidate_score > best_score {
++                    best = candidate;
++                    best_score = candidate_score;
++                }
++            }
++        }
++        best
++    }
++    fn backtrack<R: Rng>(
++        &mut self,
++        mut field: AnswerField,
++        opt: &GeneratorOption,
++        min_clue: i32,
++        prefer_turns: bool,
++        rng: &mut R,
++        mut stats: Option<&mut SearchStats>,
++    ) -> Option<LinePlacement> {
++        const HISTORY: usize = 32;
++        let mut alternatives = VecDeque::with_capacity(HISTORY);
++        let mut depth = 0;
++        let mut deepest = 0;
++        let mut placement = None;
++        let budget = (if prefer_turns { 1 } else { 8 }) * (self.height * self.width) as usize;
++        let min_endpoints = i64::from(min_clue) * 2;
++        // Twice the midpoint of the requested pair range, expressed in endpoints.
++        let target = i64::from(min_clue) + i64::from(opt.clue_limit.unwrap_or(min_clue));
++        let mut expansions = 0;
++        let mut hit_budget = false;
++        loop {
++            if i64::from(field.endpoint_possible_cells()) < min_endpoints {
++                field.set_invalid(SearchFailure::TooFewPossibleEndpoints);
++            }
++            Self::check_invalidity(&mut field, opt, Some(depth), &mut stats);
++            if !field.is_invalid() && !field.has_seed() {
++                if check_answer_validity(&field) {
++                    placement = Some(field.as_line_placement());
++                    break;
++                }
++                field.set_invalid(SearchFailure::InvalidPlacement);
++            }
++            if let Some(reason) = field.failure() {
++                if let Some(s) = stats.as_mut() {
++                    s.invalid_children += 1;
++                    s.record_failure(&field, reason);
++                }
++                if alternatives.is_empty() {
++                    break;
++                }
++            }
++            if expansions == budget {
++                hit_budget = true;
++                break;
++            }
++            expansions += 1;
++            if field.is_invalid() {
++                let (parent, cd, update, parent_depth) = alternatives.pop_back().unwrap();
++                self.pool.push(field);
++                field = parent;
++                Self::deny_update(&mut field, cd, update);
++                depth = parent_depth + 1;
++            } else {
++                let cd = if opt.prioritized_extension {
++                    field.best_seed(5, rng)
++                } else {
++                    field.frontier_seed(rng)
++                };
++                let update = Self::guided_update(&field, cd, target, prefer_turns, rng);
++                if alternatives.len() == HISTORY {
++                    let (oldest, _, _, _) = alternatives.pop_front().unwrap();
++                    self.pool.push(oldest);
++                }
++                let mut child = match self.pool.pop() {
++                    Some(mut child) => {
++                        child.copy_from(&field);
++                        child
++                    }
++                    None => field.clone(),
++                };
++                Self::apply_update(&mut child, update);
++                alternatives.push_back((field, cd, update, depth));
++                field = child;
++                depth += 1;
++                deepest = deepest.max(depth);
++            }
++        }
++        self.pool.push(field);
++        self.pool
++            .extend(alternatives.into_iter().map(|(f, _, _, _)| f));
++        if let Some(s) = stats {
++            s.expansions += expansions as u64;
++            if placement.is_none() {
++                s.budget_exhausted += hit_budget as u64;
++                *s.failure_depths.entry(deepest).or_default() += 1;
++            }
++        }
++        placement
++    }
++    fn guided_update<R: Rng>(
++        field: &AnswerField,
++        pos: LP,
++        target: i64,
++        prefer_turns: bool,
++        rng: &mut R,
++    ) -> FieldUpdate {
++        let mut nbs = field.undecided_neighbors(pos);
++        let forced = field.endpoint_forced_cells();
++        // As eligible sites disappear, prefer endpoints in proportion to the
++        // remaining deficit. The complementary branch keeps the site internal.
++        if field.get_endpoint_constraint(pos.as_vertex()) == Endpoint::Any
++            && target > i64::from(forced)
++            && i64::from(rng.gen_range(0, field.endpoint_possible_cells() - forced))
++                < target - i64::from(forced)
++        {
++            return FieldUpdate::ForceEndpoint(pos.as_vertex());
++        }
++        if field.count_neighbor(pos) == (0, 2)
++            && field.get_endpoint_constraint(pos.as_vertex()) != Endpoint::Forced
++        {
++            return FieldUpdate::Corner(nbs[0], nbs[1]);
++        }
++        if rng.gen_range(0, 4) != 0 {
++            if let Some(i) = nbs.iter().position(|&edge| {
++                field.get_edge(pos - D(edge.0 - pos.0, edge.1 - pos.1)) == Edge::Line
++            }) {
++                if !prefer_turns || nbs.len() == 1 {
++                    return FieldUpdate::Extend(nbs[i]);
++                }
++                nbs.swap_remove(i);
++            }
++        }
++        FieldUpdate::Extend(nbs[rng.gen_range(0, nbs.len())])
++    }
+     pub fn generate_and_test<R: Rng>(
+         &mut self,
+         opt: &GeneratorOption,
+@@ -268,23 +619,30 @@ impl PlacementGenerator {
+         }
+         None
+     }
+-    fn check_invalidity(field: &mut AnswerField, opt: &GeneratorOption) {
++    fn check_invalidity(
++        field: &mut AnswerField,
++        opt: &GeneratorOption,
++        backtrack_depth: Option<usize>,
++        stats: &mut Option<&mut SearchStats>,
++    ) {
+         if field.is_invalid() {
+             return;
+         }
+         if let Some(limit) = opt.clue_limit {
+-            limit_clue_number(field, limit);
++            limit_clue_number(field, limit, stats);
+             if field.is_invalid() {
+                 return;
+             }
+         }
+-        if is_entangled(field) {
+-            field.set_invalid();
++        let finished = !field.has_seed();
++        if (finished || backtrack_depth.map_or(true, |depth| depth % 8 == 0)) && is_entangled(field)
++        {
++            field.set_invalid(SearchFailure::Entangled);
+             return;
+         }
+         // TODO: better check for other symmetry types?
+-        if opt.symmetry.dyad && check_symmetry(field) {
+-            field.set_invalid();
++        if opt.symmetry.dyad && (finished || backtrack_depth.is_none()) && check_symmetry(field) {
++            field.set_invalid(SearchFailure::LineSymmetry);
+         }
+     }
+     fn choose_update<R: Rng>(field: &AnswerField, pos: LP, rng: &mut R) -> FieldUpdate {
+@@ -316,6 +674,7 @@ impl PlacementGenerator {
+                 field.decide(f, Edge::Blank);
+             }
+             FieldUpdate::Extend(e) => field.decide(e, Edge::Line),
++            FieldUpdate::ForceEndpoint(p) => field.update_endpoint_constraint(p, Endpoint::Forced),
+         }
+     }
+     fn deny_update(field: &mut AnswerField, pos: LP, update: FieldUpdate) {
+@@ -325,6 +684,9 @@ impl PlacementGenerator {
+             }
+             FieldUpdate::Endpoint(e, _) => field.decide(e, Edge::Blank),
+             FieldUpdate::Extend(e) => field.decide(e, Edge::Blank),
++            FieldUpdate::ForceEndpoint(p) => {
++                field.update_endpoint_constraint(p, Endpoint::Prohibited)
++            }
+         }
+     }
+ }
+@@ -589,17 +951,18 @@ fn check_symmetry(field: &AnswerField) -> bool {
+ 
+     n_equal as f64 >= (n_equal + n_diff) as f64 * 0.85 + 4.0f64
+ }
+-fn limit_clue_number(field: &mut AnswerField, limit: i32) {
+-    let limit = limit * 2;
++fn limit_clue_number(field: &mut AnswerField, limit: i32, stats: &mut Option<&mut SearchStats>) {
++    let limit = limit.saturating_mul(2);
+ 
+     if field.endpoint_forced_cells() > limit {
+-        field.set_invalid();
+-    } else {
+-        if field.endpoint_forced_cells() == limit {
+-            field.forbid_further_endpoint();
+-        }
+-        if field.endpoint_forced_cells() > limit {
+-            field.set_invalid();
++        field.set_invalid(SearchFailure::ClueLimit);
++    } else if field.endpoint_forced_cells() == limit {
++        field.forbid_further_endpoint();
++        if let Some(s) = stats.as_mut() {
++            s.forbid_calls += 1;
++            if field.is_invalid() {
++                s.forbid_failures += 1;
++            }
+         }
+     }
+ }
+diff --git a/src/numberlink/generator_field.rs b/src/numberlink/generator_field.rs
+index 1963bf9..46b22d4 100644
+--- a/src/numberlink/generator_field.rs
++++ b/src/numberlink/generator_field.rs
+@@ -25,12 +25,16 @@ pub struct AnswerField {
+     seeds: Vec<LP>,
+     seed_count: usize,
+     endpoint_constraint: Grid<Endpoint>,
++    endpoint_from_mirror: Grid<bool>,
+     endpoints: i32,
+     endpoint_forced_cells: i32,
++    endpoint_possible_cells: i32,
++    crossing_slack: Option<i32>,
+     chain_threshold: i32,
+     forbid_adjacent_clue: bool,
+     symmetry: Symmetry,
+-    invalid: bool,
++    invalid: Option<SearchFailure>,
++    failed_on_mirror: bool,
+     search_queue: FiniteSearchQueue,
+ }
+ 
+@@ -57,12 +61,16 @@ impl AnswerField {
+                 Some(ep) => ep.clone(),
+                 None => Grid::new(height, width, Endpoint::Any),
+             },
++            endpoint_from_mirror: Grid::new(height, width, false),
+             endpoints: 0,
+             endpoint_forced_cells: 0,
++            endpoint_possible_cells: height * width,
++            crossing_slack: None,
+             chain_threshold: opt.chain_threshold,
+             forbid_adjacent_clue: opt.forbid_adjacent_clue,
+             symmetry: opt.symmetry,
+-            invalid: false,
++            invalid: None,
++            failed_on_mirror: false,
+             search_queue: FiniteSearchQueue::new((height * width) as usize),
+         };
+ 
+@@ -70,18 +78,23 @@ impl AnswerField {
+             ret.chain_union[idx] = idx;
+             if ret.endpoint_constraint[idx] == Endpoint::Forced {
+                 ret.endpoint_forced_cells += 1;
++            } else if ret.endpoint_constraint[idx] == Endpoint::Prohibited {
++                ret.endpoint_possible_cells -= 1;
+             }
+         }
+ 
+-        ret.seeds[0] = LP(0, 0);
+-        ret.seeds[1] = LP(0, 2 * width - 2);
+-        ret.seeds[2] = LP(2 * height - 2, 0);
+-        ret.seeds[3] = LP(2 * height - 2, 2 * width - 2);
+-        ret.seed_count = 4;
+-        ret.seed_idx[LP(0, 0)] = 0;
+-        ret.seed_idx[LP(0, 2 * width - 2)] = 1;
+-        ret.seed_idx[LP(2 * height - 2, 0)] = 2;
+-        ret.seed_idx[LP(2 * height - 2, 2 * width - 2)] = 3;
++        for &corner in &[
++            LP(0, 0),
++            LP(0, 2 * width - 2),
++            LP(2 * height - 2, 0),
++            LP(2 * height - 2, 2 * width - 2),
++        ] {
++            if ret.seed_idx[corner] == -1 {
++                ret.seeds[ret.seed_count] = corner;
++                ret.seed_idx[corner] = ret.seed_count as i32;
++                ret.seed_count += 1;
++            }
++        }
+         ret
+     }
+ 
+@@ -92,14 +105,61 @@ impl AnswerField {
+         self.width
+     }
+     pub fn is_invalid(&self) -> bool {
++        self.invalid.is_some()
++    }
++    pub fn failure(&self) -> Option<SearchFailure> {
+         self.invalid
+     }
+-    pub fn set_invalid(&mut self) {
+-        self.invalid = true;
++    pub fn failed_on_mirror(&self) -> bool {
++        self.failed_on_mirror
++    }
++    pub fn set_invalid(&mut self, reason: SearchFailure) {
++        self.invalid.get_or_insert(reason);
++    }
++    fn endpoint_conflict(&mut self, pos: P, reason: SearchFailure) {
++        if !self.is_invalid() {
++            self.failed_on_mirror =
++                reason == SearchFailure::Mirror || self.endpoint_from_mirror[pos];
++            self.set_invalid(reason);
++        }
++    }
++    fn prohibited_endpoint(&mut self, pos: LP) {
++        let P(y, x) = pos.as_vertex();
++        self.endpoint_conflict(
++            pos.as_vertex(),
++            if y == 0 || x == 0 || y == self.height - 1 || x == self.width - 1 {
++                SearchFailure::OuterEndpoint
++            } else {
++                SearchFailure::ProhibitedEndpoint
++            },
++        );
+     }
+     pub fn endpoint_forced_cells(&self) -> i32 {
+         self.endpoint_forced_cells
+     }
++    pub fn endpoint_possible_cells(&self) -> i32 {
++        self.endpoint_possible_cells
++    }
++    /// Set on an empty field. Each row initially has one undecided edge across the cut.
++    pub fn target_crossings(&mut self, target: i32) {
++        self.crossing_slack = Some(self.height - target);
++    }
++
++    fn spend_crossings(&mut self, slack: i32, lost: i32) {
++        self.crossing_slack = Some(slack - lost);
++        if lost > slack {
++            self.set_invalid(SearchFailure::CrossingTarget);
++        }
++    }
++
++    fn constrain_any_endpoint(&mut self, pos: P, constraint: Endpoint) {
++        self.endpoint_constraint[pos] = constraint;
++        match constraint {
++            Endpoint::Forced => self.endpoint_forced_cells += 1,
++            Endpoint::Prohibited => self.endpoint_possible_cells -= 1,
++            Endpoint::Any => (),
++        }
++    }
+ 
+     pub fn get_edge(&self, pos: LP) -> Edge {
+         if self.field.is_valid_lp(pos) {
+@@ -175,12 +235,17 @@ impl AnswerField {
+         self.seed_count = src.seed_count;
+ 
+         self.endpoint_constraint.copy_from(&src.endpoint_constraint);
++        self.endpoint_from_mirror
++            .copy_from(&src.endpoint_from_mirror);
+         self.endpoints = src.endpoints;
+         self.endpoint_forced_cells = src.endpoint_forced_cells;
++        self.endpoint_possible_cells = src.endpoint_possible_cells;
++        self.crossing_slack = src.crossing_slack;
+         self.chain_threshold = src.chain_threshold;
+         self.forbid_adjacent_clue = src.forbid_adjacent_clue;
+         self.symmetry = src.symmetry;
+         self.invalid = src.invalid;
++        self.failed_on_mirror = src.failed_on_mirror;
+     }
+ 
+     /// Returns the representative node of the union containing `x` in `chain_connectivity`.
+@@ -236,6 +301,18 @@ impl AnswerField {
+         self.seeds[idx]
+     }
+ 
++    /// Bias growth toward the leftmost open seeds, retaining variation between attempts.
++    pub fn frontier_seed<R: Rng>(&self, rng: &mut R) -> LP {
++        let mut front = self.random_seed(rng);
++        for _ in 1..6 {
++            let candidate = self.random_seed(rng);
++            if candidate.1 < front.1 {
++                front = candidate;
++            }
++        }
++        front
++    }
++
+     fn complexity(&self, pos: LP) -> i32 {
+         let LP(y, x) = pos;
+         let ret = if y > 0 {
+@@ -282,28 +359,31 @@ impl AnswerField {
+     pub fn update_endpoint_constraint(&mut self, pos: P, constraint: Endpoint) {
+         if !self.search_queue.is_started() {
+             self.search_queue.start();
+-            self.update_endpoint_constraint_int(pos, constraint);
++            self.update_endpoint_constraint_int(pos, constraint, SearchFailure::EndpointConflict);
+             self.queue_pop_all();
+             self.search_queue.finish();
+         } else {
+-            self.update_endpoint_constraint_int(pos, constraint);
++            self.update_endpoint_constraint_int(pos, constraint, SearchFailure::EndpointConflict);
+         }
+     }
+ 
+-    fn update_endpoint_constraint_int(&mut self, pos: P, constraint: Endpoint) {
++    fn update_endpoint_constraint_int(
++        &mut self,
++        pos: P,
++        constraint: Endpoint,
++        conflict: SearchFailure,
++    ) {
+         if self.endpoint_constraint[pos] == Endpoint::Any {
+-            self.endpoint_constraint[pos] = constraint;
+-            if constraint == Endpoint::Forced {
+-                self.endpoint_forced_cells += 1;
+-            }
++            self.endpoint_from_mirror[pos] = conflict == SearchFailure::Mirror;
++            self.constrain_any_endpoint(pos, constraint);
+             self.inspect(LP::of_vertex(pos));
+         } else if self.endpoint_constraint[pos] != constraint {
+-            self.invalid = true;
++            self.endpoint_conflict(pos, conflict);
+         }
+     }
+ 
+     fn queue_pop_all(&mut self) {
+-        while !self.search_queue.empty() && !self.invalid {
++        while !self.search_queue.empty() && !self.is_invalid() {
+             let idx = self.search_queue.pop();
+             let pos = self.chain_connectivity.p(idx);
+             self.inspect_int(LP::of_vertex(pos));
+@@ -326,7 +406,7 @@ impl AnswerField {
+         let current = self.field[pos];
+         if current != Edge::Undecided {
+             if current != state {
+-                self.invalid = true;
++                self.set_invalid(SearchFailure::EdgeConflict);
+             }
+             return;
+         }
+@@ -346,10 +426,29 @@ impl AnswerField {
+ 
+             if another_end1_id == end2_id {
+                 // invalid: a self-loop will be formed
+-                self.invalid = true;
++                self.set_invalid(SearchFailure::Loop);
+                 return;
+             }
+ 
++            // A finished pair spanning the middle cut needs either a partial chain
++            // that already spans it, or an undecided cut edge. Joining chains can
++            // consume this slack even when the new edge lies far from the cut.
++            if let Some(slack) = self.crossing_slack {
++                let middle = self.width / 2;
++                let a = end1.1 < middle;
++                let b = end2.1 < middle;
++                let other_a = (another_end1_id % self.width as usize) < middle as usize;
++                let other_b = (another_end2_id % self.width as usize) < middle as usize;
++                let cut_edge = (a != b) as i32;
++                let separate_chains = (a != other_a) as i32 + (b != other_b) as i32;
++                let joined_chain = (other_a != other_b) as i32;
++                let lost = cut_edge + separate_chains - joined_chain;
++                self.spend_crossings(slack, lost);
++                if self.is_invalid() {
++                    return;
++                }
++            }
++
+             let new_length = self.chain_length[end1_id] + self.chain_length[end2_id] + 1;
+ 
+             self.chain_union[another_end1_id] = another_end2_id;
+@@ -365,6 +464,10 @@ impl AnswerField {
+                 let pos = self.chain_union.p(another_end1_id);
+                 self.extend_chain(pos);
+             }
++        } else if x == 2 * (self.width / 2) - 1 {
++            if let Some(slack) = self.crossing_slack {
++                self.spend_crossings(slack, 1);
++            }
+         }
+ 
+         // check incident vertices
+@@ -455,7 +558,7 @@ impl AnswerField {
+         let (line, undecided) = self.count_neighbor(pos);
+         if line == 0 {
+             if undecided == 0 {
+-                self.invalid = true;
++                self.set_invalid(SearchFailure::IsolatedCell);
+                 return;
+             }
+             if undecided == 1 {
+@@ -494,27 +597,26 @@ impl AnswerField {
+                 }
+             }
+         } else if line >= 3 {
+-            self.invalid = true;
++            self.set_invalid(SearchFailure::Branch);
+             return;
+         }
+ 
+         if line == 1 && undecided == 0 {
+             if self.get_endpoint_constraint(pos.as_vertex()) == Endpoint::Prohibited {
+-                self.invalid = true;
++                self.prohibited_endpoint(pos);
+                 return;
+             }
+             if self.endpoint_constraint[pos.as_vertex()] == Endpoint::Any {
+-                self.endpoint_constraint[pos.as_vertex()] = Endpoint::Forced;
+-                self.endpoint_forced_cells += 1;
++                self.constrain_any_endpoint(pos.as_vertex(), Endpoint::Forced);
+             }
+         }
+         if line == 2 {
+             if self.get_endpoint_constraint(pos.as_vertex()) == Endpoint::Forced {
+-                self.invalid = true;
++                self.endpoint_conflict(pos.as_vertex(), SearchFailure::ForcedEndpoint);
+                 return;
+             }
+             if self.endpoint_constraint[pos.as_vertex()] == Endpoint::Any {
+-                self.endpoint_constraint[pos.as_vertex()] = Endpoint::Prohibited;
++                self.constrain_any_endpoint(pos.as_vertex(), Endpoint::Prohibited);
+             }
+         }
+ 
+@@ -559,15 +661,31 @@ impl AnswerField {
+             let width = self.width;
+             let LP(y, x) = pos;
+             if self.symmetry.tetrad {
+-                self.update_endpoint_constraint(P(x / 2, width - 1 - y / 2), con);
++                self.update_endpoint_constraint_int(
++                    P(x / 2, width - 1 - y / 2),
++                    con,
++                    SearchFailure::Mirror,
++                );
+             } else if self.symmetry.dyad {
+-                self.update_endpoint_constraint(P(height - 1 - y / 2, width - 1 - x / 2), con);
++                self.update_endpoint_constraint_int(
++                    P(height - 1 - y / 2, width - 1 - x / 2),
++                    con,
++                    SearchFailure::Mirror,
++                );
+             }
+             if self.symmetry.horizontal {
+-                self.update_endpoint_constraint(P(height - 1 - y / 2, x / 2), con);
++                self.update_endpoint_constraint_int(
++                    P(height - 1 - y / 2, x / 2),
++                    con,
++                    SearchFailure::Mirror,
++                );
+             }
+             if self.symmetry.vertical {
+-                self.update_endpoint_constraint(P(y / 2, width - 1 - x / 2), con);
++                self.update_endpoint_constraint_int(
++                    P(y / 2, width - 1 - x / 2),
++                    con,
++                    SearchFailure::Mirror,
++                );
+             }
+         }
+ 
+@@ -582,13 +700,13 @@ impl AnswerField {
+                         }
+                     }
+                 } else if line >= 2 {
+-                    self.invalid = true;
++                    self.endpoint_conflict(pos.as_vertex(), SearchFailure::ForcedEndpoint);
+                 }
+             }
+             Endpoint::Prohibited => {
+                 if line == 1 {
+                     if undecided == 0 {
+-                        self.invalid = true;
++                        self.prohibited_endpoint(pos);
+                         return;
+                     } else if undecided == 1 {
+                         for &d in &FOUR_NEIGHBOURS {
+@@ -643,11 +761,11 @@ impl AnswerField {
+             let con = self.endpoint_constraint[end2_vertex];
+             match con {
+                 Endpoint::Forced => {
+-                    self.invalid = true;
++                    self.endpoint_conflict(end2_vertex, SearchFailure::ShortChain);
+                     return;
+                 }
+                 Endpoint::Any => {
+-                    self.endpoint_constraint[end2_vertex] = Endpoint::Prohibited;
++                    self.constrain_any_endpoint(end2_vertex, Endpoint::Prohibited);
+                     self.inspect(end2);
+                 }
+                 Endpoint::Prohibited => (),
+@@ -657,11 +775,11 @@ impl AnswerField {
+             let con = self.endpoint_constraint[pos];
+             match con {
+                 Endpoint::Forced => {
+-                    self.invalid = true;
++                    self.endpoint_conflict(pos, SearchFailure::ShortChain);
+                     return;
+                 }
+                 Endpoint::Any => {
+-                    self.endpoint_constraint[pos] = Endpoint::Prohibited;
++                    self.constrain_any_endpoint(pos, Endpoint::Prohibited);
+                     self.inspect(end1);
+                 }
+                 Endpoint::Prohibited => (),
+@@ -669,7 +787,7 @@ impl AnswerField {
+         }
+         match (end1_undecided, end2_undecided) {
+             (Cnt::None, Cnt::None) => {
+-                self.invalid = true;
++                self.set_invalid(SearchFailure::ShortChain);
+                 return;
+             }
+             (Cnt::None, Cnt::One(e)) | (Cnt::One(e), Cnt::None) => self.decide(e, Edge::Line),
+@@ -681,6 +799,9 @@ impl AnswerField {
+         // this function should not be called from internal functions
+         assert_eq!(self.search_queue.is_started(), false);
+ 
++        if self.endpoint_possible_cells == self.endpoint_forced_cells {
++            return;
++        }
+         self.search_queue.start();
+         for y in 0..self.height {
+             for x in 0..self.width {
+@@ -764,3 +885,56 @@ impl fmt::Debug for AnswerField {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cut_bound_and_endpoint_counts_follow_propagation() {
++        let opt = GeneratorOption {
++            chain_threshold: 1,
++            endpoint_constraint: None,
++            forbid_adjacent_clue: false,
++            symmetry: Symmetry::none(),
++            clue_limit: None,
++            prioritized_extension: false,
++        };
++        let mut field = AnswerField::new(6, 8, &opt);
++        let mut saved = field.clone();
++        field.target_crossings(2);
++        field.inspect_all();
++        // Cross the cut on rows 1 and 3, blank it on row 2, then join the
++        // two crossing chains on the left. That join consumes two crossings.
++        for &(edge, state) in &[
++            (LP(2, 7), Edge::Line),
++            (LP(6, 7), Edge::Line),
++            (LP(4, 7), Edge::Blank),
++            (LP(3, 6), Edge::Line),
++            (LP(5, 6), Edge::Line),
++        ] {
++            field.decide(edge, state);
++            assert!(!field.is_invalid());
++            saved.copy_from(&field);
++            let mut bound = 0;
++            let mut possible = 0;
++            let mut forced = 0;
++            for y in 0..6 {
++                bound += (saved.get_edge(LP(2 * y, 7)) == Edge::Undecided) as i32;
++                for x in 0..8 {
++                    let pos = P(y, x);
++                    let endpoint = saved.get_endpoint_constraint(pos);
++                    possible += (endpoint != Endpoint::Prohibited) as i32;
++                    forced += (endpoint == Endpoint::Forced) as i32;
++                    if x < 4 && saved.count_neighbor(LP::of_vertex(pos)).0 == 1 {
++                        let other = saved.chain_union.p(saved.chain_union[pos]);
++                        bound += (other.1 >= 4) as i32;
++                    }
++                }
++            }
++            assert_eq!(saved.crossing_slack, Some(bound - 2));
++            assert_eq!(saved.endpoint_possible_cells(), possible);
++            assert_eq!(saved.endpoint_forced_cells(), forced);
++        }
++    }
++}
+diff --git a/src/numberlink/mod.rs b/src/numberlink/mod.rs
+index eb15ff6..ae10818 100644
+--- a/src/numberlink/mod.rs
++++ b/src/numberlink/mod.rs
+@@ -82,6 +82,44 @@ impl LinePlacement {
+         }
+         n_lines == 1
+     }
++    /// Turn and long-run ratios on the occupied cells. A bend belongs to
++    /// both incident runs, each of which includes its two end cells.
++    pub(crate) fn shape_ratios(&self) -> (f64, f64) {
++        let mut occupied = 0u64;
++        let mut turns = 0u64;
++        let mut long_run_cells = 0u64;
++        let threshold = self.width() / 2 + self.width() % 2;
++        for y in 0..self.height() {
++            for x in 0..self.width() {
++                let p = P(y, x);
++                let left = self.right(p - D(0, 1));
++                let right = self.right(p);
++                let up = self.down(p - D(1, 0));
++                let down = self.down(p);
++                occupied += u64::from(left || right || up || down);
++                turns += u64::from((left || right) && (up || down));
++                // Visit each maximal run once, from its left or upper end.
++                for &(start, step) in &[(!left && right, D(0, 1)), (!up && down, D(1, 0))] {
++                    if start {
++                        let mut length = 2;
++                        let mut edge = LP::of_vertex(p) + step * 3;
++                        while self.get_checked(edge) {
++                            length += 1;
++                            edge = edge + step * 2;
++                        }
++                        if length >= threshold {
++                            long_run_cells += length as u64;
++                        }
++                    }
++                }
++            }
++        }
++        let denominator = occupied.max(1) as f64;
++        (
++            turns as f64 / denominator,
++            long_run_cells as f64 / denominator,
++        )
++    }
+     pub fn extract_chain_groups(&self) -> Option<Grid<i32>> {
+         let height = self.height();
+         let width = self.width();
+@@ -148,3 +186,30 @@ impl Index<usize> for AnswerDetail {
+         &self.answers[idx]
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shape_ratios_include_both_ends_of_each_qualifying_run() {
++        let mut p = LinePlacement::new(4, 7);
++        for i in 0..3 {
++            p.set_right(P(0, i), true);
++            p.set_down(P(i, 3), true);
++        }
++        assert_eq!(p.shape_ratios(), (1.0 / 7.0, 8.0 / 7.0));
++        p.set_right(P(3, 4), true);
++        p.set_right(P(3, 5), true);
++        // Width 7 gives a threshold of 4 in both directions. The L has
++        // seven cells, and its bend counts in both four-cell runs. The
++        // separate three-cell path contributes only to the denominator.
++        assert_eq!(p.shape_ratios(), (1.0 / 10.0, 8.0 / 10.0));
++
++        let mut row = LinePlacement::new(1, 6);
++        assert_eq!(row.shape_ratios(), (0.0, 0.0));
++        row.set_right(P(0, 0), true);
++        row.set_right(P(0, 1), true);
++        assert_eq!(row.shape_ratios(), (0.0, 1.0));
++    }
++}

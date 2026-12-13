@@ -5,6 +5,7 @@ edition = "2021"
 description = "Numberlink solver with DFS, SAT and cancellable worker processes"
 license = "MIT"
 repository = "https://github.com/wand125/numlin-solver"
+exclude = ["/generator", "/web", "/research"]
 
 [lib]
 path = "src/lib.rs"

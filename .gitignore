@@ -5,3 +5,8 @@
 /bench/generated/
 /bench/results/
 __pycache__/
+.DS_Store
+/research/*/target/
+/generator/work/
+/generator/live/
+/web/.cache/

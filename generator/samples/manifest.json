@@ -1,0 +1,76 @@
+{
+  "format": "numlin-refgen/1",
+  "selected": {
+    "smoke": {
+      "width": 7,
+      "height": 7,
+      "origin": {
+        "method": "sparse",
+        "seed": 3,
+        "mutations": [
+          {
+            "search_seed": 73,
+            "trial": 12,
+            "seed": 9065864356310213941
+          },
+          {
+            "search_seed": 73,
+            "trial": 35,
+            "seed": 1321110082380662110
+          }
+        ]
+      },
+      "sha256": "b2c463b8fbf6cc304a2c19c852fbe65f5d04c2ab793b005b24286ab59e1fd3a1",
+      "puzzle_id": "adc6280f5357a6baa96f1006fc0798bb695653d1647aae00585ecf9ec5e4bb26",
+      "source": "climb7/search.sqlite3#35",
+      "benchmark": {
+        "system": "Darwin",
+        "machine": "arm64",
+        "threads": 1,
+        "solver_sha256": "93626749bc7653a249efa47ac041bb57f9dd4723d4a4e3cc82a87d0cbe6a1899"
+      },
+      "check": {
+        "status": "complete",
+        "canonical_solutions": 1,
+        "unique": true,
+        "solutions": 1,
+        "solutions_at_least": 1,
+        "steps": 32,
+        "elapsed": 0.000347,
+        "direction": 6,
+        "empty_cells": 1,
+        "detour": null
+      }
+    },
+    "o15c": {
+      "width": 15,
+      "height": 15,
+      "origin": {
+        "method": "sparse",
+        "seed": 13,
+        "mutations": []
+      },
+      "sha256": "909c25b39e92e68bb617ce4b287b711bd1257ce4104bb59aa6cca19dbf0b1841",
+      "puzzle_id": "2e55ab5884c1ff11bf3ef38fef35a18939af81014d4df1a42226ff189517155d",
+      "source": "pool15/sparse-15x15-13.json",
+      "benchmark": {
+        "system": "Darwin",
+        "machine": "arm64",
+        "threads": 1,
+        "solver_sha256": "93626749bc7653a249efa47ac041bb57f9dd4723d4a4e3cc82a87d0cbe6a1899"
+      },
+      "check": {
+        "status": "complete",
+        "canonical_solutions": 1,
+        "unique": true,
+        "solutions": 1,
+        "solutions_at_least": 1,
+        "steps": 494,
+        "elapsed": 0.000663,
+        "direction": 7,
+        "empty_cells": 1,
+        "detour": null
+      }
+    }
+  }
+}
