@@ -169,6 +169,24 @@ fn original_boards_agree_with_full_enumeration_and_optional_reference() {
             let board = Board::parse(&format!("{frame}\n{}\n{frame}", rows.join("\n"))).unwrap();
             let all = enumerate(n, &cells);
             categories[all.count.min(2) as usize] += 1;
+            for (engine, threads) in [
+                (Selection::Auto, 1),
+                (Selection::Auto, 2),
+                (Selection::Flow, 5),
+            ] {
+                let options = Options {
+                    engine,
+                    threads,
+                    worker_executable: Some(env!("CARGO_BIN_EXE_numlin-solver").into()),
+                    ..Options::default()
+                };
+                let result = solve(&board, &options).unwrap();
+                let case = format!("{n}x{n} seed {seed} {engine:?}({threads})");
+                assert_eq!(result.solutions, all.count.min(2), "{case}");
+                if all.count <= 1 {
+                    assert_eq!(result.first_solution, all.first, "{case}");
+                }
+            }
             for (selection, engine) in
                 [(Selection::Dfs, Engine::Dfs), (Selection::Sat, Engine::Sat)]
             {

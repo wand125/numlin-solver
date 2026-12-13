@@ -18,6 +18,6 @@ path = "src/main.rs"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3"
 cspuz_solver_backend = { git = "https://github.com/wand125/cspuz_core", rev = "1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d" }
-rowscan_dfs = { git = "https://github.com/wand125/rowscan_dfs", rev = "a75970948164bc0982c03b0c85587b8bbfc8189d" }
+rowscan_dfs = { git = "https://github.com/wand125/rowscan_dfs", rev = "4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149", features = ["browser"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

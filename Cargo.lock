@@ -293,7 +293,7 @@ dependencies = [
  "clap",
  "cspuz_solver_backend",
  "ctrlc",
- "rowscan_dfs 0.1.0 (git+https://github.com/wand125/rowscan_dfs?rev=a75970948164bc0982c03b0c85587b8bbfc8189d)",
+ "rowscan_dfs 0.1.0 (git+https://github.com/wand125/rowscan_dfs?rev=4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149)",
  "serde",
  "serde_json",
 ]
@@ -345,7 +345,7 @@ source = "git+https://github.com/wand125/rowscan_dfs?rev=71ed3c3#71ed3c32a9cbcee
 [[package]]
 name = "rowscan_dfs"
 version = "0.1.0"
-source = "git+https://github.com/wand125/rowscan_dfs?rev=a75970948164bc0982c03b0c85587b8bbfc8189d#a75970948164bc0982c03b0c85587b8bbfc8189d"
+source = "git+https://github.com/wand125/rowscan_dfs?rev=4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149#4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149"
 
 [[package]]
 name = "serde"

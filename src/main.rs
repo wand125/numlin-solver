@@ -25,7 +25,7 @@ enum Command {
     Solve {
         #[arg(value_name = "FILE|URL")]
         input: PathBuf,
-        /// Race both engines or use a single engine.
+        /// Select the automatic schedule or a single engine.
         #[arg(long, value_enum, default_value_t = Selection::Auto)]
         engine: Selection,
         /// Search threads (1..=256, default: available parallelism).

@@ -41,7 +41,7 @@ The first example reports multiple solutions. The third path can replace its las
 | Command or option | Meaning |
 | --- | --- |
 | `solve FILE\|URL` | Report the solution count category, uniqueness, winning engine, and its solve time in seconds. |
-| `--engine auto\|dfs\|sat` | Select the engine. The default is `auto`. |
+| `--engine auto\|dfs\|sat\|flow` | Select the engine. The default is `auto`. |
 | `--threads N` | Search threads, from 1 to 256. The default is the available parallelism, capped at 256. |
 | `--answer` | Draw the first solution, or include its edge masks and detour in JSON. |
 | `--json` | Write one JSON object to standard output. |
@@ -63,9 +63,49 @@ Both commands accept a UTF-8 file or a puzz.link URL. URLs are decoded locally. 
 
 ### Engines
 
-`auto` runs DFS and SAT in separate processes, accepts the first successful result, and stops the other worker. It splits the thread budget evenly and gives an odd extra thread to DFS. With `--threads 1` it still runs one thread per engine. For a strict one-thread run, select `dfs` or `sat`. A two-thread auto run uses one search thread per engine.
+Each worker in `auto` solves the whole decision problem. The parent accepts
+the first validated result and stops and reaps all remaining workers. A failed
+worker leaves every other search running. At one thread, only SAT runs.
 
-`dfs` races row-scan directions with a default budget of 10,000,000 steps. Use it for the DFS canonical count or to reproduce a DFS result. `sat` splits the search into cubes, solves them with the CSP/SAT backend, and stops after two canonical answers. On boards with multiple solutions, the first solution can depend on the engine and scheduling. [rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/a75970948164bc0982c03b0c85587b8bbfc8189d/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d/NUMLIN-FORK.md)
+| Search budget | Whole-board SAT searches on boards of at least 225 cells | DFS threads |
+|---|---|---:|
+| 1 | Default flow | 0 |
+| 2–3 | Default flow | N − 1 |
+| 4–5 | Default and diagonal | N − 2 |
+| 6–11 | Default, diagonal and left | N − 3 |
+| 12–256 | The same three plus default flow with cell IDs | N − 4 |
+
+Below 225 cells, `auto` uses one SAT search with flow disabled and gives all
+remaining threads to DFS. Each SAT search uses the wedge rule. The first
+three omit cell IDs and keep the path propagator. The projections orient
+the pairs using different endpoint scores while retaining the same edge
+solutions. Each worker has its own learned clauses.
+
+The automatic DFS worker stops at two canonical answers. It races four
+scan directions for 100,000 steps each, then continues the best state with
+work stealing. On large boards, a short preliminary scan checks for poor
+progress from all four starting directions. If all four are below 1e-7
+after 10,000 steps each, the race considers all eight directions instead.
+The estimates only affect scheduling. Setting a non-default
+`Options::race_budget` skips the preliminary scan and uses the supplied
+budget for the four candidates. Both DFS modes disable fingerprint-only
+failure memoization.
+
+- `dfs` retains the full DFS canonical count and eight-way direction race
+  with a default budget of 10,000,000 steps per direction.
+- `sat` retains row-scan cube splitting and stops after two canonical answers.
+- `flow` races only whole-board SAT models. It uses up to five threads, in
+  order of default orientation, diagonal, left, default with cell IDs, and
+  right. It reports `sat` as the winning engine. The default orientation
+  follows the backend's automatic flow threshold.
+
+The first answer on a puzzle with several solutions can depend on scheduling.
+The portfolio requires a backend with `--root` and the `diagonal`, `left`
+and `right` flow orientations. With the older pinned backend the single-cube
+fallback lacks those optimizations. Use a matching worker executable when
+selecting `auto` or `flow`.
+
+[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d/NUMLIN-FORK.md)
 
 ## Rust library
 
@@ -93,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Solution::solutions` retains the winning count after the detour check. Use `solution.solutions.min(2)` for the CLI's three categories. `links[y * width + x]` is a bit mask with up = 1, right = 2, down = 4, and left = 8. Zero denotes an unused cell. `board.pair_ids(links)` validates the complete topology and returns the dense pair number of each cell.
 
-A single engine with no timeout runs in the calling process. Auto, deadlines, and `solve_cancellable` use a `numlin-solver` executable. The library looks beside the calling program and then on `PATH`. Set `Options::worker_executable` to supply an explicit binary. For cancellation, share an `AtomicBool` with the thread that requests the stop.
+`Selection::Dfs` and `Selection::Sat` with no timeout run in the calling process. `Selection::Auto`, `Selection::Flow`, deadlines, and `solve_cancellable` use a `numlin-solver` executable. The library looks beside the calling program and then on `PATH`. Set `Options::worker_executable` to supply an explicit binary. For cancellation, share an `AtomicBool` with the thread that requests the stop.
 
 ```rust
 use numlin_solver::{solve_cancellable, Board, Error, Options, Solution};

@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-type Completion = (Engine, Result<Solution, String>);
+type Completion = (usize, Result<Solution, String>);
 
 struct Job {
     child: Arc<Mutex<Child>>,
@@ -31,6 +31,8 @@ impl Job {
     fn start(
         executable: &Path,
         request: &Request,
+        id: usize,
+        strategy: &str,
         board: Arc<Board>,
         sender: mpsc::Sender<Completion>,
     ) -> Result<Self, String> {
@@ -42,13 +44,14 @@ impl Job {
         let mut command = Command::new(executable);
         command
             .arg("--worker")
+            .env(crate::worker::STRATEGY, strategy)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // The foreground CLI handles Ctrl-C and reaps both workers itself.
+            // The foreground CLI handles Ctrl-C and reaps the workers itself.
             command.process_group(0);
         }
         #[cfg(windows)]
@@ -80,7 +83,7 @@ impl Job {
                     let written = stdin.write_all(&message).map_err(|e| e.to_string());
                     drop(stdin);
                     let result = written.and_then(|()| read_result(stdout, &child, &board, engine));
-                    let _ = sender.send((engine, result));
+                    let _ = sender.send((id, result));
                 })
                 .map_err(|e| e.to_string())?,
         );
@@ -172,6 +175,39 @@ fn validate_solution(board: &Board, solution: &Solution) -> Result<(), String> {
     Ok(())
 }
 
+// Each SAT child has its own complete model and private learned clauses.
+// Leave the rest of the search budget to a single work-stealing DFS pool.
+fn schedule(
+    selection: Selection,
+    threads: usize,
+    area: usize,
+) -> Vec<(Engine, usize, &'static str)> {
+    match selection {
+        Selection::Dfs => return vec![(Engine::Dfs, threads, "")],
+        Selection::Sat => return vec![(Engine::Sat, threads, "")],
+        Selection::Flow => {
+            return ["whole", "diagonal", "left", "ids", "right"]
+                .into_iter()
+                .take(threads)
+                .map(|strategy| (Engine::Sat, 1, strategy))
+                .collect();
+        }
+        Selection::Auto => {}
+    }
+    let mut jobs = vec![(Engine::Sat, 1, "whole")];
+    if area >= 225 {
+        for (minimum, strategy) in [(4, "diagonal"), (6, "left"), (12, "ids")] {
+            if threads >= minimum {
+                jobs.push((Engine::Sat, 1, strategy));
+            }
+        }
+    }
+    if threads > jobs.len() {
+        jobs.push((Engine::Dfs, threads - jobs.len(), "edges"));
+    }
+    jobs
+}
+
 pub(crate) fn solve(
     board: &Board,
     options: &Options,
@@ -190,20 +226,17 @@ pub(crate) fn solve(
             None => Ok(poll),
         }
     };
-    let engines = match options.engine {
-        Selection::Auto => vec![
-            (Engine::Dfs, options.threads.div_ceil(2)),
-            (Engine::Sat, (options.threads / 2).max(1)),
-        ],
-        Selection::Dfs => vec![(Engine::Dfs, options.threads)],
-        Selection::Sat => vec![(Engine::Sat, options.threads)],
-    };
+    let engines = schedule(
+        options.engine,
+        options.threads,
+        board.width() * board.height(),
+    );
     let board = Arc::new(board.clone());
     let (sender, receiver) = mpsc::channel();
     let mut jobs = Vec::new();
     let mut failures = Vec::new();
     let text = board.to_url();
-    for (engine, threads) in engines {
+    for (id, (engine, threads, strategy)) in engines.iter().copied().enumerate() {
         remaining()?;
         let request = Request {
             engine,
@@ -211,14 +244,21 @@ pub(crate) fn solve(
             threads,
             race_budget: options.race_budget,
         };
-        match Job::start(executable, &request, Arc::clone(&board), sender.clone()) {
-            Ok(job) => jobs.push((engine, job)),
+        match Job::start(
+            executable,
+            &request,
+            id,
+            strategy,
+            Arc::clone(&board),
+            sender.clone(),
+        ) {
+            Ok(job) => jobs.push((id, job)),
             Err(e) => failures.push(format!("{}: {e}", engine.name())),
         }
     }
     drop(sender);
     while !jobs.is_empty() {
-        let (engine, result) = match receiver.recv_timeout(remaining()?) {
+        let (id, result) = match receiver.recv_timeout(remaining()?) {
             Ok(done) => done,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -233,10 +273,47 @@ pub(crate) fn solve(
                 return Ok(solution);
             }
             Err(e) => {
+                let engine = engines[id].0;
                 failures.push(format!("{}: {e}", engine.name()));
-                jobs.retain(|(active, _)| *active != engine);
+                jobs.retain(|(active, _)| *active != id);
             }
         }
     }
     Err(Error::Worker(failures.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_budget_is_never_oversubscribed() {
+        for selection in [
+            Selection::Auto,
+            Selection::Dfs,
+            Selection::Sat,
+            Selection::Flow,
+        ] {
+            for area in [1, 224, 225, 1024] {
+                for n in 1..=256 {
+                    let jobs = schedule(selection, n, area);
+                    assert!(jobs.iter().all(|job| job.1 > 0));
+                    let used: usize = jobs.iter().map(|job| job.1).sum();
+                    if selection == Selection::Flow {
+                        assert_eq!(used, n.min(5));
+                        assert!(jobs.iter().all(|j| j.0 == Engine::Sat && j.1 == 1));
+                    } else {
+                        assert_eq!(used, n);
+                    }
+                    if selection == Selection::Auto {
+                        assert_eq!(
+                            jobs.iter().filter(|j| j.0 == Engine::Dfs).count(),
+                            usize::from(n > 1)
+                        );
+                        assert!(jobs.iter().filter(|j| j.0 == Engine::Sat).all(|j| j.1 == 1));
+                    }
+                }
+            }
+        }
+    }
 }

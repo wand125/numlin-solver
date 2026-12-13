@@ -117,3 +117,50 @@ fn worker_lifecycle() {
     cancellation_and_timeout_reap_both_workers();
     auto_accepts_the_first_success_and_reaps_the_other_worker();
 }
+
+#[test]
+fn one_failed_sat_child_does_not_retire_the_other() {
+    // Each lane has a unique horizontal route. The second SAT child waits
+    // until both the DFS child and the failing SAT child have started.
+    let rows: Vec<_> = (1..=15)
+        .map(|id| format!("{id} {} {id}", ["."; 13].join(" ")))
+        .collect();
+    let board = Board::parse(&format!(
+        "---------------\n{}\n---------------",
+        rows.join("\n")
+    ))
+    .unwrap();
+    let route: Vec<_> = (0..225)
+        .map(|i| match i % 15 {
+            0 => 2,
+            14 => 8,
+            _ => 10,
+        })
+        .collect();
+    let reply = serde_json::json!({
+        "engine": "sat", "direction": 0, "steps": 0, "solutions": 1,
+        "canonical_solutions": 1, "first_solution": route, "elapsed_seconds": 0,
+        "cubes": 1, "cubes_solved": 1
+    });
+    let fixture = WorkerFixture::new(&format!(
+        r#"
+case "$NUMLIN_WORKER_STRATEGY" in
+  whole) echo '{{"error":"failed"}}'; exit 2 ;;
+  diagonal)
+    while [ ! -s "$0.dfs" ]; do sleep 0.01; done
+    sleep 0.1
+    echo '{reply}'
+    ;;
+  *) exec sleep 30 ;;
+esac
+"#
+    ));
+    let options = Options {
+        threads: 4,
+        ..fixture.options()
+    };
+    let result = solve_cancellable(&board, &options, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.engine, Engine::Sat);
+    assert!(result.is_unique());
+    fixture.assert_reaped();
+}

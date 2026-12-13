@@ -28,9 +28,10 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub engine: Selection,
-    /// Search threads (1..=256). Auto assigns at least one to each engine.
+    /// Search threads (1..=256). Auto uses one whole-board SAT search at one thread.
     pub threads: usize,
-    /// DFS direction race budget, in search steps.
+    /// DFS direction race budget per candidate, in search steps. Auto uses
+    /// shorter probes when this is set to DEFAULT_RACE_BUDGET.
     pub race_budget: u64,
     /// Wall-clock limit for a worker run, including startup.
     pub timeout: Option<Duration>,
@@ -80,8 +81,9 @@ fn validate(board: &Board, options: &Options) -> Result<(), Error> {
     board.validate().map_err(Error::InvalidBoard)
 }
 
-/// Solve in the calling process for a single engine. Auto and time-limited
-/// searches use child processes so the remaining work can be stopped.
+/// DFS and cube SAT without a deadline run in the calling process.
+/// Auto, Flow and time-limited searches use child processes so the remaining
+/// work can be stopped.
 pub fn solve(board: &Board, options: &Options) -> Result<Solution, Error> {
     let engine = match (options.engine, options.timeout) {
         (Selection::Dfs, None) => Engine::Dfs,

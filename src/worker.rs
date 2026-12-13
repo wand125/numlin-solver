@@ -1,11 +1,15 @@
 use crate::input::Board;
-use rowscan_dfs::{solve_race, Options};
+use rowscan_dfs::{solve_race, solve_race_query, Options, SolutionQuery, RACE_EDGES};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 
 pub const DEFAULT_RACE_BUDGET: u64 = 10_000_000;
 pub const MAX_PROTOCOL_BYTES: u64 = 1_048_576;
+
+// A hint for children of the automatic scheduler. The public Request wire
+// format stays unchanged, so an older worker can still solve either request.
+pub(crate) const STRATEGY: &str = "NUMLIN_WORKER_STRATEGY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +33,8 @@ pub enum Selection {
     Auto,
     Dfs,
     Sat,
+    /// Race whole-board SAT models without running DFS.
+    Flow,
 }
 
 impl Selection {
@@ -37,6 +43,7 @@ impl Selection {
             Self::Auto => "auto",
             Self::Dfs => "dfs",
             Self::Sat => "sat",
+            Self::Flow => "flow",
         }
     }
 }
@@ -109,8 +116,21 @@ pub enum Reply {
 }
 
 pub fn solve_request(request: &Request) -> Result<Solution, String> {
+    run_request(request, "")
+}
+
+fn run_request(request: &Request, strategy: &str) -> Result<Solution, String> {
     check_options(request.threads, request.race_budget)?;
     let board = Board::parse(&request.puzzle_text)?;
+    match (request.engine, strategy) {
+        (Engine::Dfs, "edges") => return decide_dfs(&board, request),
+        (Engine::Sat, "whole") => return solve_whole(&board, "auto", true),
+        (Engine::Sat, "diagonal") => return solve_whole(&board, "diagonal", true),
+        (Engine::Sat, "left") => return solve_whole(&board, "left", true),
+        (Engine::Sat, "right") => return solve_whole(&board, "right", true),
+        (Engine::Sat, "ids") => return solve_whole(&board, "auto", false),
+        _ => {}
+    }
     solve_board(&board, request.engine, request.threads, request.race_budget)
 }
 
@@ -136,10 +156,69 @@ pub(crate) fn solve_board(
     }
     let options = Options {
         threads,
+        memo_bits: 0,
         ..Options::default()
     };
     let raced = solve_race(&board.puzzle, race_budget, &options);
-    let outcome = raced.outcome;
+    dfs_solution(board, raced.outcome, started)
+}
+
+// Probe the usual four starts before committing to them. On a very
+// unbalanced tree, another scan direction can be orders of magnitude
+// cheaper. This is only a scheduling hint; the race starts from scratch.
+fn scan_candidates(board: &Board) -> usize {
+    if board.width() * board.height() < 225 {
+        return RACE_EDGES;
+    }
+    for d in board.puzzle.edge_directions() {
+        let mut probe = rowscan_dfs::BrowserSearch::new(
+            board.puzzle.clone(),
+            d,
+            Options {
+                memo_bits: 0,
+                ..Options::default()
+            },
+        );
+        probe.run_budget(10_000, 2);
+        let (_, state, _) = probe.report();
+        if state.finished || state.progress >= 1e-7 {
+            return RACE_EDGES;
+        }
+    }
+    0 // All eight directions.
+}
+
+fn decide_dfs(board: &Board, request: &Request) -> Result<Solution, String> {
+    let started = Instant::now();
+    let options = Options {
+        threads: request.threads,
+        // Never discard a branch based on a fingerprint alone.
+        memo_bits: 0,
+        race_candidates: if request.race_budget == DEFAULT_RACE_BUDGET {
+            scan_candidates(board)
+        } else {
+            RACE_EDGES
+        },
+        ..Options::default()
+    };
+    let query = SolutionQuery {
+        max_solutions: Some(2),
+        ..SolutionQuery::default()
+    };
+    let budget = if request.race_budget == DEFAULT_RACE_BUDGET {
+        100_000
+    } else {
+        request.race_budget
+    };
+    let raced = solve_race_query(&board.puzzle, budget, &options, &query)?;
+    dfs_solution(board, raced.outcome, started)
+}
+
+fn dfs_solution(
+    board: &Board,
+    outcome: rowscan_dfs::Outcome,
+    started: Instant,
+) -> Result<Solution, String> {
     Ok(Solution {
         direction: outcome.direction,
         steps: outcome.steps,
@@ -151,6 +230,32 @@ pub(crate) fn solve_board(
             started,
         )
     })
+}
+
+fn solve_whole(board: &Board, projection: &str, edges_only: bool) -> Result<Solution, String> {
+    let started = Instant::now();
+    let args = [
+        "--quiet",
+        "--threads",
+        "1",
+        "--max",
+        "2",
+        "--flow",
+        projection,
+        "--root",
+        "--no-steal",
+        "--balance",
+        "0",
+        "--cubes",
+        "1",
+    ];
+    let result = cspuz_solver_backend::numlin_cube::run(
+        args.into_iter()
+            .chain(edges_only.then_some("--edges-only"))
+            .map(String::from)
+            .chain([sat_url(board)]),
+    );
+    sat_solution(board, result, started)
 }
 
 fn sat_url(board: &Board) -> String {
@@ -178,6 +283,14 @@ fn solve_sat(threads: usize, board: &Board, started: Instant) -> Result<Solution
         ]
         .into_iter(),
     );
+    sat_solution(board, result, started)
+}
+
+fn sat_solution(
+    board: &Board,
+    result: cspuz_solver_backend::numlin_cube::DriverResult,
+    started: Instant,
+) -> Result<Solution, String> {
     if result.code != 0 && result.code != 1 {
         return Err(format!("SAT driver exited with code {}", result.code));
     }
@@ -232,7 +345,7 @@ pub fn run(reader: impl BufRead, mut writer: impl Write) -> io::Result<bool> {
             return Err("request exceeds 1 MiB".into());
         }
         let request = serde_json::from_str::<Request>(&line).map_err(|e| e.to_string())?;
-        solve_request(&request)
+        run_request(&request, &std::env::var(STRATEGY).unwrap_or_default())
     })();
     let success = result.is_ok();
     let reply = match result {
@@ -248,6 +361,46 @@ pub fn run(reader: impl BufRead, mut writer: impl Write) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_workers_agree_on_decisions_and_unique_routes() {
+        for (text, expected) in [
+            ("1..1", 1),
+            ("1\n.\n.\n1", 1),
+            ("1...1\n2...2", 1),
+            ("1.2\n...\n2.1", 0),
+            ("..1..\n.....\n.2.2.\n.....\n..1..", 2),
+            (include_str!("../bench/smoke.txt"), 2),
+        ] {
+            let board = Board::parse(text).unwrap();
+            let mut unique = None;
+            for (engine, strategy) in [
+                (Engine::Dfs, "edges"),
+                (Engine::Sat, "whole"),
+                (Engine::Sat, "diagonal"),
+                (Engine::Sat, "left"),
+                (Engine::Sat, "right"),
+                (Engine::Sat, "ids"),
+            ] {
+                let request = Request {
+                    engine,
+                    puzzle_text: text.into(),
+                    threads: if engine == Engine::Dfs { 3 } else { 1 },
+                    race_budget: 2,
+                };
+                let result = run_request(&request, strategy).unwrap();
+                assert_eq!(result.solutions, expected, "{strategy}: {text}");
+                if let Some(links) = result.first_solution {
+                    board.pair_ids(&links).unwrap();
+                    if expected == 1 {
+                        assert_eq!(unique.get_or_insert_with(|| links.clone()), &links);
+                    }
+                } else {
+                    assert_eq!(expected, 0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn worker_counts_and_original_orientation_masks() {
