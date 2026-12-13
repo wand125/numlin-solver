@@ -35,7 +35,8 @@ def measure(solver, board, engine, threads, timeout):
         count, winner = result["solutions"], result["engine"]
         if count not in (0, 1, 2) or result["unique"] is not (count == 1):
             raise ValueError("inconsistent solution count and uniqueness")
-        if winner not in ("dfs", "sat") or engine not in ("auto", winner):
+        expected = "sat" if engine == "flow" else engine
+        if winner not in ("dfs", "sat") or expected not in ("auto", winner):
             raise ValueError(f"unexpected winning engine {winner}")
         row.update(solutions=count, unique=str(result["unique"]).lower(), winner=winner,
                    elapsed_seconds=f'{result["elapsed_seconds"]:.6f}', status="ok")
@@ -66,6 +67,7 @@ def main():
     parser.add_argument("boards", nargs="*", type=Path, help="board files or directories of .txt boards")
     parser.add_argument("--solver", type=Path, default=HERE.parent / "target/release/numlin-solver")
     parser.add_argument("--threads", nargs="+", type=int, default=[2])
+    parser.add_argument("--engines", nargs="+", choices=(*ENGINES, "flow"), default=ENGINES)
     parser.add_argument("--timeout", metavar="SECS", help="wall-clock limit per solve")
     parser.add_argument("--out-dir", type=Path, default=HERE / "results")
     args = parser.parse_args()
@@ -85,7 +87,7 @@ def main():
     for board in boards:
         group = [
             measure(args.solver.resolve(), board, engine, n, args.timeout)
-            for n in args.threads for engine in ENGINES
+            for n in args.threads for engine in args.engines
         ]
         completed = [row for row in group if row["status"] == "ok"]
         if len({row["solutions"] for row in completed}) > 1:

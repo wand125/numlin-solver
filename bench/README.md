@@ -29,6 +29,8 @@ On the measurement machine, choose the thread counts and per-solve time limit. R
 python3 bench/run.py bench/generated --threads 1 2 4 --timeout 300 --out-dir bench/results
 ```
 
-Positional arguments accept individual files and directories of `.txt` boards. The default input is `bench/boards/`. Pass `--solver PATH` to select a different executable. The default is the release binary in `target/release/`. The default thread list contains 2, and the default has no timeout. Auto always starts both engines, even for a thread setting of 1.
+Positional arguments accept individual files and directories of `.txt` boards. The default input is `bench/boards/`. Pass `--solver PATH` to select a different executable. The default is the release binary in `target/release/`. The default thread list contains 2, and the default has no timeout.
+
+The default engine list is `auto dfs sat`. Pass `--engines auto dfs sat flow` to include cooperative flow SAT, which reports `sat` as its winner. With one thread, `auto` runs only whole-board SAT.
 
 `results.tsv` and `results.md` contain the requested engine, thread count, solution count category (0, 1, or 2 for multiple), uniqueness, winning engine and status. `elapsed_seconds` comes from the winning engine. `wall_seconds` includes CLI startup and worker cleanup. The runner compares the count for every completed combination on each board. Disagreement, a worker error, or a timeout is recorded in both reports and makes the script exit with status 1. Timings depend on the machine and build.
