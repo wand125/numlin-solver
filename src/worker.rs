@@ -33,7 +33,7 @@ pub enum Selection {
     Auto,
     Dfs,
     Sat,
-    /// Race whole-board SAT models without running DFS.
+    /// Run one cooperative flow SAT search with all threads.
     Flow,
 }
 
@@ -123,8 +123,12 @@ fn run_request(request: &Request, strategy: &str) -> Result<Solution, String> {
     check_options(request.threads, request.race_budget)?;
     let board = Board::parse(&request.puzzle_text)?;
     match (request.engine, strategy) {
-        (Engine::Dfs, "edges") => return decide_dfs(&board, request),
+        (Engine::Dfs, "edges") => return decide_dfs(&board, request, RACE_EDGES),
+        (Engine::Dfs, "wide") => return decide_dfs(&board, request, 0),
+        #[cfg(not(target_family = "wasm"))]
+        (Engine::Sat, "coop") => return solve_cooperative(&board, request.threads),
         (Engine::Sat, "whole") => return solve_whole(&board, "auto", true),
+        // Keep accepting projection hints from older callers.
         (Engine::Sat, "diagonal") => return solve_whole(&board, "diagonal", true),
         (Engine::Sat, "left") => return solve_whole(&board, "left", true),
         (Engine::Sat, "right") => return solve_whole(&board, "right", true),
@@ -163,42 +167,17 @@ pub(crate) fn solve_board(
     dfs_solution(board, raced.outcome, started)
 }
 
-// Probe the usual four starts before committing to them. On a very
-// unbalanced tree, another scan direction can be orders of magnitude
-// cheaper. This is only a scheduling hint; the race starts from scratch.
-fn scan_candidates(board: &Board) -> usize {
-    if board.width() * board.height() < 225 {
-        return RACE_EDGES;
-    }
-    for d in board.puzzle.edge_directions() {
-        let mut probe = rowscan_dfs::BrowserSearch::new(
-            board.puzzle.clone(),
-            d,
-            Options {
-                memo_bits: 0,
-                ..Options::default()
-            },
-        );
-        probe.run_budget(10_000, 2);
-        let (_, state, _) = probe.report();
-        if state.finished || state.progress >= 1e-7 {
-            return RACE_EDGES;
-        }
-    }
-    0 // All eight directions.
-}
-
-fn decide_dfs(board: &Board, request: &Request) -> Result<Solution, String> {
+fn decide_dfs(
+    board: &Board,
+    request: &Request,
+    race_candidates: usize,
+) -> Result<Solution, String> {
     let started = Instant::now();
     let options = Options {
         threads: request.threads,
         // Never discard a branch based on a fingerprint alone.
         memo_bits: 0,
-        race_candidates: if request.race_budget == DEFAULT_RACE_BUDGET {
-            scan_candidates(board)
-        } else {
-            RACE_EDGES
-        },
+        race_candidates,
         ..Options::default()
     };
     let query = SolutionQuery {
@@ -230,6 +209,27 @@ fn dfs_solution(
             started,
         )
     })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn solve_cooperative(board: &Board, threads: usize) -> Result<Solution, String> {
+    let started = Instant::now();
+    let result = cspuz_solver_backend::numlin_coop::run(
+        [
+            "--quiet".into(),
+            "--threads".into(),
+            threads.to_string(),
+            "--max".into(),
+            "2".into(),
+            "--mode".into(),
+            "adaptive".into(),
+            "--share".into(),
+            if threads == 1 { "none" } else { "all" }.into(),
+            sat_url(board),
+        ]
+        .into_iter(),
+    );
+    sat_solution(board, result, started)
 }
 
 fn solve_whole(board: &Board, projection: &str, edges_only: bool) -> Result<Solution, String> {
@@ -376,6 +376,8 @@ mod tests {
             let mut unique = None;
             for (engine, strategy) in [
                 (Engine::Dfs, "edges"),
+                (Engine::Dfs, "wide"),
+                (Engine::Sat, "coop"),
                 (Engine::Sat, "whole"),
                 (Engine::Sat, "diagonal"),
                 (Engine::Sat, "left"),
@@ -385,7 +387,11 @@ mod tests {
                 let request = Request {
                     engine,
                     puzzle_text: text.into(),
-                    threads: if engine == Engine::Dfs { 3 } else { 1 },
+                    threads: if engine == Engine::Dfs || strategy == "coop" {
+                        3
+                    } else {
+                        1
+                    },
                     race_budget: 2,
                 };
                 let result = run_request(&request, strategy).unwrap();

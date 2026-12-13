@@ -50,7 +50,11 @@ echo "$$" > "$0.$engine"
         let mut workers = 0;
         for entry in fs::read_dir(&self.0).unwrap() {
             let entry = entry.unwrap();
-            if !entry.file_name().to_string_lossy().starts_with("worker.pid.") {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("worker.pid.")
+            {
                 continue;
             }
             workers += 1;
@@ -62,7 +66,7 @@ echo "$$" > "$0.$engine"
                 .unwrap();
             assert!(!probe.success(), "worker {pid} survived");
         }
-        assert!(workers >= 2);
+        assert_eq!(workers, 2);
     }
 }
 
@@ -130,9 +134,9 @@ fn worker_lifecycle() {
 }
 
 #[test]
-fn one_failed_sat_child_does_not_retire_the_other() {
-    // Each lane has a unique horizontal route. The second SAT child waits
-    // until both the DFS child and the failing SAT child have started.
+fn cooperative_child_survives_a_failed_dfs_probe_race() {
+    // Each lane has a unique horizontal route. Exercise the large-board
+    // schedule with one SAT process and one failing DFS process.
     let rows: Vec<_> = (1..=15)
         .map(|id| format!("{id} {} {id}", ["."; 13].join(" ")))
         .collect();
@@ -156,13 +160,13 @@ fn one_failed_sat_child_does_not_retire_the_other() {
     let fixture = WorkerFixture::new(&format!(
         r#"
 case "$NUMLIN_WORKER_STRATEGY" in
-  whole) echo '{{"error":"failed"}}'; exit 2 ;;
-  diagonal)
+  edges) echo '{{"error":"failed"}}'; exit 2 ;;
+  coop)
     while [ ! -s "$0.dfs" ]; do sleep 0.01; done
     sleep 0.1
     echo '{reply}'
     ;;
-  *) exec sleep 30 ;;
+  *) exit 2 ;;
 esac
 "#
     ));

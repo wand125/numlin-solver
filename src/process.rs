@@ -175,35 +175,95 @@ fn validate_solution(board: &Board, solution: &Solution) -> Result<(), String> {
     Ok(())
 }
 
-// Each SAT child has its own complete model and private learned clauses.
-// Leave the rest of the search budget to a single work-stealing DFS pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DfsPace {
+    Stalled,
+    Typical,
+    Fast,
+}
+
+const FAST_PROGRESS: f64 = 1e-4;
+const LOW_PROGRESS: f64 = 1e-5;
+
+fn classify(mut advance: impl FnMut(usize) -> Result<f64, Error>) -> Result<DfsPace, Error> {
+    let mut progress = advance(10_000)?;
+    // Some initially slow scans recover by 100k steps. Extend only these
+    // uncertain starts, retaining the original DFS state in each direction.
+    if (1e-7..LOW_PROGRESS).contains(&progress) {
+        progress = advance(90_000)?;
+    }
+    Ok(if progress >= FAST_PROGRESS {
+        DfsPace::Fast
+    } else if progress < LOW_PROGRESS {
+        DfsPace::Stalled
+    } else {
+        DfsPace::Typical
+    })
+}
+
+// The estimates only guide scheduling. Each child proves its own result.
+fn probe(board: &Board, check: impl Fn() -> Result<Duration, Error>) -> Result<DfsPace, Error> {
+    let mut starts = Vec::with_capacity(4);
+    for direction in board.puzzle.edge_directions() {
+        check()?;
+        starts.push(rowscan_dfs::BrowserSearch::new(
+            board.puzzle.clone(),
+            direction,
+            rowscan_dfs::Options {
+                memo_bits: 0,
+                ..Default::default()
+            },
+        ));
+    }
+    classify(|steps| {
+        let mut best = 0.0_f64;
+        for search in &mut starts {
+            for _ in 0..steps / 1_000 {
+                check()?;
+                search.run_budget(1_000, 2);
+                let state = search.report().1;
+                if state.finished {
+                    return Ok(1.0);
+                }
+                best = best.max(state.progress);
+                if best >= FAST_PROGRESS {
+                    return Ok(best);
+                }
+            }
+        }
+        Ok(best)
+    })
+}
+
 fn schedule(
     selection: Selection,
     threads: usize,
     area: usize,
+    pace: DfsPace,
 ) -> Vec<(Engine, usize, &'static str)> {
     match selection {
         Selection::Dfs => return vec![(Engine::Dfs, threads, "")],
         Selection::Sat => return vec![(Engine::Sat, threads, "")],
-        Selection::Flow => {
-            return ["whole", "diagonal", "left", "ids", "right"]
-                .into_iter()
-                .take(threads)
-                .map(|strategy| (Engine::Sat, 1, strategy))
-                .collect();
-        }
+        Selection::Flow => return vec![(Engine::Sat, threads, "coop")],
         Selection::Auto => {}
     }
-    let mut jobs = vec![(Engine::Sat, 1, "whole")];
-    if area >= 225 {
-        for (minimum, strategy) in [(4, "diagonal"), (6, "left"), (12, "ids")] {
-            if threads >= minimum {
-                jobs.push((Engine::Sat, 1, strategy));
-            }
+    let sat = if threads <= 2 || area < 225 {
+        1
+    } else {
+        match pace {
+            DfsPace::Stalled => threads - 1,
+            DfsPace::Typical => threads / 2,
+            DfsPace::Fast => (threads / 4).max(1),
         }
-    }
-    if threads > jobs.len() {
-        jobs.push((Engine::Dfs, threads - jobs.len(), "edges"));
+    };
+    let mut jobs = vec![(Engine::Sat, sat, if area < 225 { "whole" } else { "coop" })];
+    if threads > sat {
+        let directions = if pace == DfsPace::Stalled {
+            "wide"
+        } else {
+            "edges"
+        };
+        jobs.push((Engine::Dfs, threads - sat, directions));
     }
     jobs
 }
@@ -226,11 +286,17 @@ pub(crate) fn solve(
             None => Ok(poll),
         }
     };
-    let engines = schedule(
-        options.engine,
-        options.threads,
-        board.width() * board.height(),
-    );
+    let area = board.width() * board.height();
+    let pace = if options.engine == Selection::Auto
+        && options.threads > 1
+        && area >= 225
+        && options.race_budget == crate::DEFAULT_RACE_BUDGET
+    {
+        probe(board, remaining)?
+    } else {
+        DfsPace::Typical
+    };
+    let engines = schedule(options.engine, options.threads, area, pace);
     let board = Arc::new(board.clone());
     let (sender, receiver) = mpsc::channel();
     let mut jobs = Vec::new();
@@ -287,6 +353,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_observes_cancellation_before_searching() {
+        let board = Board::parse("1..1").unwrap();
+        assert!(matches!(
+            probe(&board, || Err(Error::Cancelled)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(probe(&board, || Ok(Duration::ZERO)).unwrap(), DfsPace::Fast);
+    }
+
+    #[test]
+    fn only_uncertain_starts_need_a_second_probe() {
+        use DfsPace::*;
+        for (start, after, pace) in [
+            (0.0, None, Stalled),
+            (1e-7, Some(1e-6), Stalled),
+            (1e-6, Some(1e-5), Typical),
+            (1e-6, Some(1e-4), Fast),
+            (1e-5, None, Typical),
+            (1e-4, None, Fast),
+        ] {
+            let mut calls = vec![];
+            let result = classify(|steps| {
+                calls.push(steps);
+                Ok(if steps == 10_000 {
+                    start
+                } else {
+                    after.unwrap()
+                })
+            });
+            assert_eq!(result.unwrap(), pace);
+            assert_eq!(calls[0], 10_000);
+            assert_eq!(calls.get(1).copied(), after.map(|_| 90_000));
+        }
+    }
+
+    #[test]
+    fn auto_reserves_a_search_for_each_engine_when_possible() {
+        use DfsPace::*;
+        let auto = |n, area, pace| schedule(Selection::Auto, n, area, pace);
+        assert_eq!(auto(1, 225, Typical), [(Engine::Sat, 1, "coop")]);
+        assert_eq!(
+            auto(2, 225, Stalled),
+            [(Engine::Sat, 1, "coop"), (Engine::Dfs, 1, "wide")]
+        );
+        assert_eq!(
+            auto(8, 224, Typical),
+            [(Engine::Sat, 1, "whole"), (Engine::Dfs, 7, "edges")]
+        );
+        for (pace, k, dirs) in [
+            (Fast, 2, "edges"),
+            (Typical, 4, "edges"),
+            (Stalled, 7, "wide"),
+        ] {
+            assert_eq!(
+                auto(8, 225, pace),
+                [(Engine::Sat, k, "coop"), (Engine::Dfs, 8 - k, dirs)]
+            );
+        }
+    }
+
+    #[test]
     fn search_budget_is_never_oversubscribed() {
         for selection in [
             Selection::Auto,
@@ -294,23 +421,30 @@ mod tests {
             Selection::Sat,
             Selection::Flow,
         ] {
-            for area in [1, 224, 225, 1024] {
+            for (area, pace) in [
+                (1, DfsPace::Typical),
+                (224, DfsPace::Typical),
+                (225, DfsPace::Typical),
+                (225, DfsPace::Fast),
+                (1024, DfsPace::Stalled),
+            ] {
                 for n in 1..=256 {
-                    let jobs = schedule(selection, n, area);
+                    let jobs = schedule(selection, n, area, pace);
                     assert!(jobs.iter().all(|job| job.1 > 0));
                     let used: usize = jobs.iter().map(|job| job.1).sum();
+                    assert_eq!(used, n);
                     if selection == Selection::Flow {
-                        assert_eq!(used, n.min(5));
-                        assert!(jobs.iter().all(|j| j.0 == Engine::Sat && j.1 == 1));
-                    } else {
-                        assert_eq!(used, n);
+                        assert_eq!(jobs, [(Engine::Sat, n, "coop")]);
                     }
                     if selection == Selection::Auto {
                         assert_eq!(
                             jobs.iter().filter(|j| j.0 == Engine::Dfs).count(),
                             usize::from(n > 1)
                         );
-                        assert!(jobs.iter().filter(|j| j.0 == Engine::Sat).all(|j| j.1 == 1));
+                        assert_eq!(jobs.iter().filter(|j| j.0 == Engine::Sat).count(), 1);
+                        if n <= 2 || area < 225 {
+                            assert_eq!(jobs[0].1, 1);
+                        }
                     }
                 }
             }

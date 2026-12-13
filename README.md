@@ -20,11 +20,16 @@ The crates under `research/` are standalone and are not built with the root crat
 
 ## Build
 
-Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend. From the repository root, build the CLI or install it on your path.
+Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend.
+This version requires the Numberlink fork of `cspuz_solver_backend` with
+`numlin_coop::run`. The pinned revision predates that API. Until the dependency
+is updated, use Cargo's `[patch]` configuration for the fork and for the
+matching `rowscan_dfs` with the `race-cut` and `rim-owners` defaults. Build the
+CLI from the repository root and use the same version for worker processes.
 
 ```sh
-cargo build --release --locked
-cargo install --path . --locked
+cargo build --release
+cargo install --path .
 ```
 
 ## CLI
@@ -63,47 +68,44 @@ Both commands accept a UTF-8 file or a puzz.link URL. URLs are decoded locally. 
 
 ### Engines
 
-Each worker in `auto` solves the whole decision problem. The parent accepts
-the first validated result and stops and reaps all remaining workers. A failed
-worker leaves every other search running. At one thread, only SAT runs.
+`auto` runs SAT and DFS in separate child processes. Each can decide the
+entire board. The parent accepts the first validated result and stops and
+reaps the other child. If a child fails, the other search continues. One
+thread runs whole-board SAT alone. Two threads give one to each engine.
 
-| Search budget | Whole-board SAT searches on boards of at least 225 cells | DFS threads |
-|---|---|---:|
-| 1 | Default flow | 0 |
-| 2–3 | Default flow | N − 1 |
-| 4–5 | Default and diagonal | N − 2 |
-| 6–11 | Default, diagonal and left | N − 3 |
-| 12–256 | The same three plus default flow with cell IDs | N − 4 |
+Below 225 cells, `auto` gives SAT one thread, disables flow and assigns the
+rest to DFS. On larger boards it uses cooperative flow SAT. With at least
+two threads, a preliminary DFS scan estimates progress in four directions,
+up to 10,000 steps per direction. When the best progress is at least 1e-7
+but below 1e-5, the same scans can continue to 100,000 steps each. The
+estimate affects scheduling only.
 
-Below 225 cells, `auto` uses one SAT search with flow disabled and gives all
-remaining threads to DFS. Each SAT search uses the wedge rule. The first
-three omit cell IDs and keep the path propagator. The projections orient
-the pairs using different endpoint scores while retaining the same edge
-solutions. Each worker has its own learned clauses.
+| Best preliminary progress | SAT threads out of N | SAT / DFS at N = 8 |
+|---|---:|---:|
+| Below 1e-7 initially or still below 1e-5 after extension | N − 1 | 7 / 1 |
+| At least 1e-4 or completed | max(1, floor(N / 4)) | 2 / 6 |
+| Otherwise | floor(N / 2) | 4 / 4 |
 
-The automatic DFS worker stops at two canonical answers. It races four
-scan directions for 100,000 steps each, then continues the best state with
-work stealing. On large boards, a short preliminary scan checks for poor
-progress from all four starting directions. If all four are below 1e-7
-after 10,000 steps each, the race considers all eight directions instead.
-The estimates only affect scheduling. Setting a non-default
-`Options::race_budget` skips the preliminary scan and uses the supplied
-budget for the four candidates. Both DFS modes disable fingerprint-only
-failure memoization.
+The automatic DFS search stops at two canonical solutions. It races four
+directions for 100,000 steps each, then continues the best state with work
+stealing. For the slowest group it races all eight directions.
+A non-default `Options::race_budget` skips the preliminary scan,
+uses the ordinary split and supplies the budget for the four candidates.
+Both DFS modes disable fingerprint-only failure memoization.
 
 - `dfs` retains the full DFS canonical count and eight-way direction race
   with a default budget of 10,000,000 steps per direction.
 - `sat` retains row-scan cube splitting and stops after two canonical answers.
-- `flow` races only whole-board SAT models. It uses up to five threads, in
-  order of default orientation, diagonal, left, default with cell IDs, and
-  right. It reports `sat` as the winning engine. The default orientation
-  follows the backend's automatic flow threshold.
+- `flow` gives every thread to cooperative flow SAT on any board size and
+  reports `sat` as the winning engine.
 
+Cooperative SAT uses the same flow encoding for every thread. One thread
+searches the whole board. Multiple threads split on flow thresholds, prepare
+up to eight cubes per thread and exchange short learned clauses. When a
+thread is idle, a thread that has accumulated 262,144 conflicts may divide
+a long-running cube or the last cube. Each child must accumulate at least
+16,384 conflicts before it can be divided again.
 The first answer on a puzzle with several solutions can depend on scheduling.
-The portfolio requires a backend with `--root` and the `diagonal`, `left`
-and `right` flow orientations. With the older pinned backend the single-cube
-fallback lacks those optimizations. Use a matching worker executable when
-selecting `auto` or `flow`.
 
 [rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d/NUMLIN-FORK.md)
 
