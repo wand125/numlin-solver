@@ -1,0 +1,12 @@
+[package]
+name = "numlin_native"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+debug = 1
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[dependencies]
