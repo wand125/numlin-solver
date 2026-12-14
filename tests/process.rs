@@ -26,6 +26,7 @@ case "$request" in
   *'"engine":"dfs"'*) engine=dfs ;;
   *) engine=sat ;;
 esac
+echo "$$" > "$0.pid.$$"
 echo "$$" > "$0.$engine"
 "#;
         fs::write(&script, format!("{header}{behavior}\n")).unwrap();
@@ -44,7 +45,20 @@ echo "$$" > "$0.$engine"
 
     fn assert_reaped(&self) {
         for name in ["worker.dfs", "worker.sat"] {
-            let pid = fs::read_to_string(self.0.join(name)).unwrap();
+            assert!(self.0.join(name).is_file());
+        }
+        let mut workers = 0;
+        for entry in fs::read_dir(&self.0).unwrap() {
+            let entry = entry.unwrap();
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("worker.pid.")
+            {
+                continue;
+            }
+            workers += 1;
+            let pid = fs::read_to_string(entry.path()).unwrap();
             let probe = Command::new("kill")
                 .args(["-0", pid.trim()])
                 .stderr(Stdio::null())
@@ -52,6 +66,7 @@ echo "$$" > "$0.$engine"
                 .unwrap();
             assert!(!probe.success(), "worker {pid} survived");
         }
+        assert_eq!(workers, 2);
     }
 }
 
@@ -116,4 +131,51 @@ echo '{{"engine":"'$engine'","direction":0,"steps":0,"solutions":1,"canonical_so
 fn worker_lifecycle() {
     cancellation_and_timeout_reap_both_workers();
     auto_accepts_the_first_success_and_reaps_the_other_worker();
+}
+
+#[test]
+fn cooperative_child_survives_a_failed_dfs_probe_race() {
+    // Each lane has a unique horizontal route. Exercise the large-board
+    // schedule with one SAT process and one failing DFS process.
+    let rows: Vec<_> = (1..=15)
+        .map(|id| format!("{id} {} {id}", ["."; 13].join(" ")))
+        .collect();
+    let board = Board::parse(&format!(
+        "---------------\n{}\n---------------",
+        rows.join("\n")
+    ))
+    .unwrap();
+    let route: Vec<_> = (0..225)
+        .map(|i| match i % 15 {
+            0 => 2,
+            14 => 8,
+            _ => 10,
+        })
+        .collect();
+    let reply = serde_json::json!({
+        "engine": "sat", "direction": 0, "steps": 0, "solutions": 1,
+        "canonical_solutions": 1, "first_solution": route, "elapsed_seconds": 0,
+        "cubes": 1, "cubes_solved": 1
+    });
+    let fixture = WorkerFixture::new(&format!(
+        r#"
+case "$NUMLIN_WORKER_STRATEGY" in
+  edges) echo '{{"error":"failed"}}'; exit 2 ;;
+  coop)
+    while [ ! -s "$0.dfs" ]; do sleep 0.01; done
+    sleep 0.1
+    echo '{reply}'
+    ;;
+  *) exit 2 ;;
+esac
+"#
+    ));
+    let options = Options {
+        threads: 4,
+        ..fixture.options()
+    };
+    let result = solve_cancellable(&board, &options, &AtomicBool::new(false)).unwrap();
+    assert_eq!(result.engine, Engine::Sat);
+    assert!(result.is_unique());
+    fixture.assert_reaped();
 }

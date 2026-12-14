@@ -12,17 +12,17 @@ The page needs two WebAssembly bundles that are not stored in this repository. T
 
 | Engine | Source | Revision |
 |---|---|---|
-| SAT cube-and-conquer | [wand125/cspuz_core](https://github.com/wand125/cspuz_core) (a fork of semiexp/cspuz_core) | `1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d` |
-| Row-scan DFS | [wand125/rowscan_dfs](https://github.com/wand125/rowscan_dfs) | `a75970948164bc0982c03b0c85587b8bbfc8189d` |
+| SAT cube-and-conquer | [wand125/cspuz_core](https://github.com/wand125/cspuz_core) (a fork of semiexp/cspuz_core) | `f4914b42b08871b5d0d04fa0d23095a45e2dc6fe` |
+| Row-scan DFS | [wand125/rowscan_dfs](https://github.com/wand125/rowscan_dfs) | `ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47` |
 
 Prerequisites: Rust with the `wasm32-unknown-emscripten` target, Emscripten on `PATH`, Python 3. The bundles were last built with emcc 6.0.13. Check out both engines, then run the build script from this directory.
 
 ```sh
 git clone https://github.com/wand125/cspuz_core ../../cspuz_core
-git -C ../../cspuz_core checkout 1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d
+git -C ../../cspuz_core checkout f4914b42b08871b5d0d04fa0d23095a45e2dc6fe
 git -C ../../cspuz_core submodule update --init --recursive
 git clone https://github.com/wand125/rowscan_dfs ../../rowscan_dfs
-git -C ../../rowscan_dfs checkout a75970948164bc0982c03b0c85587b8bbfc8189d
+git -C ../../rowscan_dfs checkout ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47
 ./build.sh
 ```
 

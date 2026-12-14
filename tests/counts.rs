@@ -169,6 +169,33 @@ fn original_boards_agree_with_full_enumeration_and_optional_reference() {
             let board = Board::parse(&format!("{frame}\n{}\n{frame}", rows.join("\n"))).unwrap();
             let all = enumerate(n, &cells);
             categories[all.count.min(2) as usize] += 1;
+            for (engine, threads) in [
+                (Selection::Auto, 1),
+                (Selection::Auto, 2),
+                (Selection::Auto, 8),
+                (Selection::Flow, 1),
+                (Selection::Flow, 5),
+            ] {
+                let options = Options {
+                    engine,
+                    threads,
+                    worker_executable: Some(env!("CARGO_BIN_EXE_numlin-solver").into()),
+                    ..Options::default()
+                };
+                let result = solve(&board, &options).unwrap();
+                let case = format!("{n}x{n} seed {seed} {engine:?}({threads})");
+                assert_eq!(result.solutions, all.count.min(2), "{case}");
+                if engine == Selection::Flow {
+                    assert_eq!(result.engine, Engine::Sat);
+                    assert!(result.cubes_solved.unwrap() <= result.cubes.unwrap());
+                    if threads == 1 {
+                        assert_eq!(result.cubes, Some(1));
+                    }
+                }
+                if all.count <= 1 {
+                    assert_eq!(result.first_solution, all.first, "{case}");
+                }
+            }
             for (selection, engine) in
                 [(Selection::Dfs, Engine::Dfs), (Selection::Sat, Engine::Sat)]
             {
@@ -203,6 +230,44 @@ fn original_boards_agree_with_full_enumeration_and_optional_reference() {
     }
     eprintln!("exhaustive board counts [zero, one, multiple] = {categories:?}");
     assert!(categories.iter().all(|&n| n > 0));
+}
+
+#[test]
+fn automatic_and_cooperative_search_cover_the_flow_threshold() {
+    // A full row for each label leaves no space for alternative routes.
+    let rows: Vec<_> = (1..=15)
+        .map(|id| format!("{id} {} {id}", ["."; 13].join(" ")))
+        .collect();
+    let text = format!("---------------\n{}\n---------------", rows.join("\n"));
+    let board = Board::parse(&text).unwrap();
+    for (engine, threads, race_budget) in [
+        (Selection::Auto, 1, DEFAULT_RACE_BUDGET),
+        (Selection::Auto, 2, DEFAULT_RACE_BUDGET),
+        (Selection::Auto, 8, DEFAULT_RACE_BUDGET),
+        (Selection::Auto, 8, 10),
+        (Selection::Flow, 8, DEFAULT_RACE_BUDGET),
+    ] {
+        let options = Options {
+            engine,
+            threads,
+            race_budget,
+            worker_executable: Some(env!("CARGO_BIN_EXE_numlin-solver").into()),
+            ..Options::default()
+        };
+        let result = solve(&board, &options).unwrap();
+        assert!(result.is_unique());
+        if threads == 1 {
+            assert_eq!(result.engine, Engine::Sat);
+            assert_eq!(result.cubes, Some(1));
+        }
+        let links = result.first_solution.unwrap();
+        assert_eq!(links.len(), 225);
+        for row in links.as_chunks::<15>().0 {
+            assert_eq!(row[0], 2);
+            assert_eq!(&row[1..14], &[10; 13]);
+            assert_eq!(row[14], 8);
+        }
+    }
 }
 
 #[test]

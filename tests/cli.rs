@@ -26,7 +26,7 @@ fn solve_convert_and_worker_protocol() {
         success(&["convert", url, "--to", "text"]),
         include_str!("../bench/smoke.txt")
     );
-    for engine in ["dfs", "sat", "auto"] {
+    for engine in ["dfs", "sat", "auto", "flow"] {
         let reply = success(&[
             "solve",
             url,
@@ -46,7 +46,9 @@ fn solve_convert_and_worker_protocol() {
         assert_eq!(value["first_solution"].as_array().unwrap().len(), 20);
         assert_eq!(value["detour"], serde_json::json!([13, 18, 19, 14]));
         assert!(matches!(value["engine"].as_str(), Some("dfs" | "sat")));
-        if engine != "auto" {
+        if engine == "flow" {
+            assert_eq!(value["engine"], "sat");
+        } else if engine != "auto" {
             assert_eq!(value["engine"], engine);
         }
         assert!(value["elapsed_seconds"].as_f64().unwrap() >= 0.0);

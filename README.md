@@ -21,7 +21,7 @@ The crates under `research/` are standalone and are not built with the root crat
 
 ## Build
 
-Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend. From the repository root, build the CLI or install it on your path.
+Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend. From the repository root, build the CLI or install it on your path. Worker processes must be the same version as the caller.
 
 ```sh
 cargo build --release --locked
@@ -42,7 +42,7 @@ The first example reports multiple solutions. The third path can replace its las
 | Command or option | Meaning |
 | --- | --- |
 | `solve FILE\|URL` | Report the solution count category, uniqueness, winning engine, and its solve time in seconds. |
-| `--engine auto\|dfs\|sat` | Select the engine. The default is `auto`. |
+| `--engine auto\|dfs\|sat\|flow` | Select the engine. The default is `auto`. |
 | `--threads N` | Search threads, from 1 to 256. The default is the available parallelism, capped at 256. |
 | `--answer` | Draw the first solution, or include its edge masks and detour in JSON. |
 | `--json` | Write one JSON object to standard output. |
@@ -64,9 +64,46 @@ Both commands accept a UTF-8 file or a puzz.link URL. URLs are decoded locally. 
 
 ### Engines
 
-`auto` runs DFS and SAT in separate processes, accepts the first successful result, and stops the other worker. It splits the thread budget evenly and gives an odd extra thread to DFS. With `--threads 1` it still runs one thread per engine. For a strict one-thread run, select `dfs` or `sat`. A two-thread auto run uses one search thread per engine.
+`auto` runs SAT and DFS in separate child processes. Each can decide the
+entire board. The parent accepts the first validated result and stops and
+reaps the other child. If a child fails, the other search continues. One
+thread runs whole-board SAT alone. Two threads give one to each engine.
 
-`dfs` races row-scan directions with a default budget of 10,000,000 steps. Use it for the DFS canonical count or to reproduce a DFS result. `sat` splits the search into cubes, solves them with the CSP/SAT backend, and stops after two canonical answers. On boards with multiple solutions, the first solution can depend on the engine and scheduling. [rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/a75970948164bc0982c03b0c85587b8bbfc8189d/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d/NUMLIN-FORK.md)
+Below 225 cells, `auto` gives SAT one thread, disables flow and assigns the
+rest to DFS. On larger boards it uses cooperative flow SAT. With at least
+two threads, a preliminary DFS scan estimates progress in four directions,
+up to 10,000 steps per direction. When the best progress is at least 1e-7
+but below 1e-5, the same scans can continue to 100,000 steps each. The
+estimate affects scheduling only.
+
+| Best preliminary progress | SAT threads out of N | SAT / DFS at N = 8 |
+|---|---:|---:|
+| Below 1e-7 initially or still below 1e-5 after extension | N − 1 | 7 / 1 |
+| At least 1e-4 or completed | max(1, floor(N / 4)) | 2 / 6 |
+| Otherwise | floor(N / 2) | 4 / 4 |
+
+The automatic DFS search stops at two canonical solutions. It races four
+directions for 100,000 steps each, then continues the best state with work
+stealing. For the slowest group it races all eight directions.
+A non-default `Options::race_budget` skips the preliminary scan,
+uses the ordinary split and supplies the budget for the four candidates.
+Both DFS modes disable fingerprint-only failure memoization.
+
+- `dfs` retains the full DFS canonical count and eight-way direction race
+  with a default budget of 10,000,000 steps per direction.
+- `sat` retains row-scan cube splitting and stops after two canonical answers.
+- `flow` gives every thread to cooperative flow SAT on any board size and
+  reports `sat` as the winning engine.
+
+Cooperative SAT uses the same flow encoding for every thread. One thread
+searches the whole board. Multiple threads split on flow thresholds, prepare
+up to eight cubes per thread and exchange short learned clauses. When a
+thread is idle, a thread that has accumulated 262,144 conflicts may divide
+a long-running cube or the last cube. Each child must accumulate at least
+16,384 conflicts before it can be divided again.
+The first answer on a puzzle with several solutions can depend on scheduling.
+
+[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/f4914b42b08871b5d0d04fa0d23095a45e2dc6fe/NUMLIN-FORK.md)
 
 ## Rust library
 
@@ -94,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Solution::solutions` retains the winning count after the detour check. Use `solution.solutions.min(2)` for the CLI's three categories. `links[y * width + x]` is a bit mask with up = 1, right = 2, down = 4, and left = 8. Zero denotes an unused cell. `board.pair_ids(links)` validates the complete topology and returns the dense pair number of each cell.
 
-A single engine with no timeout runs in the calling process. Auto, deadlines, and `solve_cancellable` use a `numlin-solver` executable. The library looks beside the calling program and then on `PATH`. Set `Options::worker_executable` to supply an explicit binary. For cancellation, share an `AtomicBool` with the thread that requests the stop.
+`Selection::Dfs` and `Selection::Sat` with no timeout run in the calling process. `Selection::Auto`, `Selection::Flow`, deadlines, and `solve_cancellable` use a `numlin-solver` executable. The library looks beside the calling program and then on `PATH`. Set `Options::worker_executable` to supply an explicit binary. For cancellation, share an `AtomicBool` with the thread that requests the stop.
 
 ```rust
 use numlin_solver::{solve_cancellable, Board, Error, Options, Solution};
