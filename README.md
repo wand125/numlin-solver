@@ -20,16 +20,11 @@ The crates under `research/` are standalone and are not built with the root crat
 
 ## Build
 
-Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend.
-This version requires the Numberlink fork of `cspuz_solver_backend` with
-`numlin_coop::run`. The pinned revision predates that API. Until the dependency
-is updated, use Cargo's `[patch]` configuration for the fork and for the
-matching `rowscan_dfs` with the `race-cut` and `rim-owners` defaults. Build the
-CLI from the repository root and use the same version for worker processes.
+Use a current stable Rust toolchain, Git, and a C++ compiler for the SAT backend. From the repository root, build the CLI or install it on your path. Worker processes must be the same version as the caller.
 
 ```sh
-cargo build --release
-cargo install --path .
+cargo build --release --locked
+cargo install --path . --locked
 ```
 
 ## CLI
@@ -107,7 +102,7 @@ a long-running cube or the last cube. Each child must accumulate at least
 16,384 conflicts before it can be divided again.
 The first answer on a puzzle with several solutions can depend on scheduling.
 
-[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d/NUMLIN-FORK.md)
+[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/f4914b42b08871b5d0d04fa0d23095a45e2dc6fe/NUMLIN-FORK.md)
 
 ## Rust library
 

@@ -158,7 +158,7 @@ dependencies = [
 [[package]]
 name = "cspuz_core"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d#1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d"
+source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
 dependencies = [
  "cc",
 ]
@@ -166,7 +166,7 @@ dependencies = [
 [[package]]
 name = "cspuz_rs"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d#1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d"
+source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
 dependencies = [
  "cspuz_core",
 ]
@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "cspuz_rs_puzzles"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d#1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d"
+source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
 dependencies = [
  "base64",
  "cspuz_core",
@@ -186,7 +186,7 @@ dependencies = [
 [[package]]
 name = "cspuz_solver_backend"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d#1ce42c5d53bc5d604e09abb7b34aa3596b4bd13d"
+source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
 dependencies = [
  "cspuz_rs",
  "cspuz_rs_puzzles",
@@ -293,7 +293,7 @@ dependencies = [
  "clap",
  "cspuz_solver_backend",
  "ctrlc",
- "rowscan_dfs 0.1.0 (git+https://github.com/wand125/rowscan_dfs?rev=4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149)",
+ "rowscan_dfs 0.1.0 (git+https://github.com/wand125/rowscan_dfs?rev=ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47)",
  "serde",
  "serde_json",
 ]
@@ -345,7 +345,7 @@ source = "git+https://github.com/wand125/rowscan_dfs?rev=71ed3c3#71ed3c32a9cbcee
 [[package]]
 name = "rowscan_dfs"
 version = "0.1.0"
-source = "git+https://github.com/wand125/rowscan_dfs?rev=4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149#4c7d8c9c7801d42a5f6c88c6bc27e1fcc9717149"
+source = "git+https://github.com/wand125/rowscan_dfs?rev=ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47#ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47"
 
 [[package]]
 name = "serde"
