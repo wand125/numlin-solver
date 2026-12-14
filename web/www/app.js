@@ -1,6 +1,8 @@
 import {decodePuzzle, answerText, answerSVG} from './answer.js';
 import {defaults, Scheduler} from './scheduler.js';
 import {DFSScheduler} from './dfs_scheduler.js';
+import {CoopScheduler} from './coop_scheduler.js';
+import {PortfolioScheduler, DFS_OPTIONS} from './portfolio.js';
 export const I18N = {
   "lang_ja": {"en":"日本語", "ja":"日本語"},
   "lang_en": {"en":"English", "ja":"English"},
@@ -16,6 +18,11 @@ export const I18N = {
   "placeholder": {"en": "https://puzz.link/p?numlin/… or p?numlin/…", "ja": "https://puzz.link/p?numlin/… または p?numlin/…"},
   "workers": {"en": "Workers", "ja": "ワーカー数"},
   "engine": {"en": "Engine", "ja": "エンジン"},
+  "portfolio": {"en": "Auto (cooperative SAT + DFS)", "ja": "自動（協調 SAT ＋ 行走査 DFS）"},
+  "portfolio_old": {"en": "Plain SAT + cubes + DFS", "ja": "単体 SAT ＋ キューブ ＋ 行走査 DFS"},
+  "coop": {"en": "Cooperative SAT", "ja": "協調 SAT"},
+  "coop_winner": {"en": "Cooperative SAT", "ja": "協調 SAT"},
+  "coop_stats": {"en": " · {c} conflicts · {n} shared clauses", "ja": " · 衝突 {c} 回 · 共有節 {n} 件"},
   "sat": {"en": "SAT cube-and-conquer", "ja": "SAT キューブ分割探索"},
   "dfs": {"en": "Row-scan DFS", "ja": "行走査DFS"},
   "start": {"en": "Solve puzzle", "ja": "問題を解く"},
@@ -101,8 +108,6 @@ let language = document.documentElement.lang;
 const t = (id, values = {}) => I18N[id][language].replace(/\{(\w+)\}/g, (_, key) => values[key] ?? "");
 const $ = id => document.getElementById(id);
 const form = $('solver-form');
-// Advanced browser settings are code constants; SAT uses scheduler.js defaults (max = 2).
-const DFS_OPTIONS = {direction: 'race', cut: 25, memo_bits: 24, diag_shortcut: false};
 
 function applyLanguage() {
   document.documentElement.lang = language;
@@ -177,11 +182,12 @@ $('theme').addEventListener('change', () => {
 const params = new URLSearchParams(location.search);
 const threads = params.get('threads') ?? params.get('workers');
 form.elements.threads.value = threads || defaults.threads;
-form.elements.engine.value = params.get('engine') === 'dfs' ? 'dfs' : 'sat';
+const engines = new Map([['sat', Scheduler], ['dfs', DFSScheduler], ['coop', CoopScheduler],
+  ['portfolio', PortfolioScheduler], ['portfolio-old', PortfolioScheduler]]);
+form.elements.engine.value = engines.has(params.get('engine')) ? params.get('engine') : 'portfolio';
 function updateEngine() {
   document.documentElement.dataset.engine = form.elements.engine.value;
 }
-// The engine control is a radio group (RadioNodeList has no addEventListener): listen on the form.
 form.addEventListener('change', e => { if (e.target.name === 'engine') updateEngine(); });
 updateEngine();
 $('url').value = params.get('url') || '';
@@ -190,10 +196,12 @@ applyLanguage();
 const log = $('log');
 const seconds = ms => t('seconds', {n:(ms/1000).toFixed(1)});
 function cells(row, values) { for (const value of values) { const td = document.createElement('td'); td.textContent = value; row.append(td); } }
-function render(s) {
-  const active = s.active();
+function render(run) {
+  const s = run.current ?? run;
+  const active = run.active();
+  const coop = s.engine === 'coop';
   const dfs = s.engine === 'dfs';
-  $('start').disabled = active; $('stop').disabled = !active; $('download').disabled = !s.logs.length;
+  $('start').disabled = active; $('stop').disabled = !active; $('download').disabled = !run.logs.length;
   for (const element of form.querySelectorAll('input,select')) element.disabled = active;
   if (!active) updateEngine();
   const report = s.continuation?.report;
@@ -202,12 +210,13 @@ function render(s) {
     estimate:report ? t('dfs_estimate', {n:(100*report.progress).toFixed(1)}) : '',
     steps:report ? t('dfs_steps', {n:report.steps.toExponential(1), total:report.est_total === null ? '∞' : report.est_total.toExponential(1)}) : '',
   }) : t('solving_dfs');
-  $('status').textContent = ({generating: dfs ? t('loading_dfs') : t('generating'), solving: dfs ? dfsStatus : t('solving_sat', {n:Math.min(s.found,s.o.max)}), complete: t('complete'), stopped: t('stopped'), error: t('error')})[s.phase];
-  $('done').textContent = `${s.done} / ${dfs ? s.startedDirections : s.nodes.filter(n => !n.synthetic).length}`;
+  $('status').textContent = ({generating: dfs ? t('loading_dfs') : t('generating'), solving: dfs ? dfsStatus : t('solving_sat', {n:Math.min(s.found,s.o.max)}), complete: t('complete'), stopped: t('stopped'), error: t('error')})[run.phase];
+  if (coop) $('status').textContent += t('coop_stats', {c:s.conflicts, n:s.shared});
+  $('done').textContent = `${s.done} / ${dfs ? s.startedDirections : s.total ?? s.nodes.filter(n => !n.synthetic).length}`;
   const liveTotal = s.liveTotal ? s.liveTotal() : s.totalEst;
   const work = liveTotal > 0 ? 100*s.workDone()/liveTotal : null;
   $('work').textContent = work === null ? '—' : `${work.toFixed(1)}%`;
-  $('elapsed').textContent = seconds(s.result?.wall_ms ?? s.elapsed());
+  $('elapsed').textContent = seconds(run.result?.wall_ms ?? run.elapsed());
   const solveTask = dfs ? s.raceStage === 'continuation' ? 'resume' : 'dfs' : 'solve';
   const busy = s.slots.filter(slot => slot.job?.type === solveTask).reduce((ms,slot) => ms+s.now()-slot.job.started, 0);
   $('cpu').textContent = seconds(s.cpu+busy); $('steals').textContent = dfs ? '—' : s.steals;
@@ -241,31 +250,31 @@ function render(s) {
     }
   } else {
     for (const slot of [...s.slots, ...(s.plainSlot ? [s.plainSlot] : [])]) {
-      const n = !dfs && slot.job?.id !== undefined ? s.nodes[slot.job.id] : null;
+      const n = !dfs && slot.job?.id !== undefined ? coop ? slot.job : s.nodes[slot.job.id] : null;
       const task = slot.job ? dfs ? slot.job.type === 'dfs' ? t('dir', {d:slot.job.direction}) : t('preparing')
         : `${t(slot.job.type === 'cubes' ? 'cubes_task' : slot.job.type)}${n ? ` / ${n.id}` : ''}` : active ? slot.ready ? t('idle') : t('loading') : t('stopped');
       const row = document.createElement('tr');
       cells(row, [slot.id, task,
-        n?.depth ?? '—', n ? n.cube.est.toExponential(2) : '—', slot.job ? seconds(s.now()-slot.job.started) : '—', slot.peak ? t('memory_value', {n:(slot.peak/1048576).toFixed(0)}) : '—']);
+        n?.depth ?? '—', n?.cube ? n.cube.est.toExponential(2) : '—', slot.job ? seconds(s.now()-slot.job.started) : '—', slot.peak ? t('memory_value', {n:(slot.peak/1048576).toFixed(0)}) : '—']);
       $('workers').append(row);
     }
   }
   $('recent').replaceChildren();
   for (const item of s.recent) { const row = document.createElement('tr'); cells(row, [String(item.id).startsWith('dir ') ? t('dir', {d:String(item.id).slice(4)}) : item.id, item.answers, seconds(item.elapsed_ms)]); $('recent').append(row); }
   renderAnswer(s);
-  if (s.result) {
-    window.numlinResult = s.result;
-    $('result-json').textContent = JSON.stringify(s.result);
-    document.documentElement.dataset.status = s.phase;
-    if (s.phase === 'complete') {
-      if (dfs) $('result').textContent = t('dfs_result', {n:s.result.solutions, d:s.result.direction, time:seconds(s.result.wall_ms)});
+  if (run.result) {
+    window.numlinResult = run.result;
+    $('result-json').textContent = JSON.stringify(run.result);
+    document.documentElement.dataset.status = run.phase;
+    if (run.phase === 'complete') {
+      if (dfs) $('result').textContent = t('dfs_result', {n:run.result.solutions, d:run.result.direction, time:seconds(run.result.wall_ms)});
       else {
-        const classification = s.o.short_only ? (s.result.answers ? t('short_exists') : t('no_short')) : s.result.answers >= 2 ? t('not_unique') : s.result.answers === 0 ? t('no_solution') : s.o.max > 1 ? t('unique') : t('limit');
-        $('result').textContent = t('sat_result', {max:s.o.max, n:s.result.answers, classification, time:seconds(s.result.wall_ms)}) + ` · ${t(s.result.winner === 'plain' ? 'plain_winner' : 'cubes_winner')}`;
+        const classification = s.o.short_only ? (run.result.answers ? t('short_exists') : t('no_short')) : run.result.answers >= 2 ? t('not_unique') : run.result.answers === 0 ? t('no_solution') : s.o.max > 1 ? t('unique') : t('limit');
+        $('result').textContent = t('sat_result', {max:s.o.max, n:run.result.answers, classification, time:seconds(run.result.wall_ms)}) + ` · ${t(coop ? 'coop_winner' : run.result.winner === 'plain' ? 'plain_winner' : 'cubes_winner')}`;
       }
-    } else $('result').textContent = s.phase === 'error' ? displayError(s.result.error) : t('incomplete');
+    } else $('result').textContent = run.phase === 'error' ? displayError(run.result.error) : t('incomplete');
     // Automation watches this event or #result-json. exit=1 does not close a user's tab.
-    if (!s.reported) { s.reported = true; window.dispatchEvent(new CustomEvent('numlin-finished', {detail:s.result})); }
+    if (!run.reported) { run.reported = true; window.dispatchEvent(new CustomEvent('numlin-finished', {detail:run.result})); }
   }
 }
 form.addEventListener('submit', event => {
@@ -274,10 +283,11 @@ form.addEventListener('submit', event => {
   clearAnswer();
   log.value = ''; $('result').textContent = ''; $('result-json').textContent = 'null'; window.numlinResult = null;
   document.documentElement.dataset.status = 'running';
-  const dfs = form.elements.engine.value === 'dfs';
-  const options = {threads: Number(form.elements.threads.value), ...(dfs ? DFS_OPTIONS : {})};
-  scheduler = new (dfs ? DFSScheduler : Scheduler)({url: $('url').value.trim(), options, name: params.get('name') || 'numlin',
-    workerFactory: () => new Worker(new URL(dfs ? './dfs_worker.js' : './worker.js', import.meta.url), {type: 'module'}), onChange: render,
+  const engine = form.elements.engine.value;
+  const options = {threads: Number(form.elements.threads.value), ...(engine === 'dfs' ? DFS_OPTIONS : {})};
+  if (engine === 'portfolio-old') options.sat = 'sat';
+  scheduler = new (engines.get(engine))({url: $('url').value.trim(), options, name: params.get('name') || 'numlin',
+    workerFactory: (_, kind = engine) => new Worker(new URL(kind === 'dfs' ? './dfs_worker.js' : './worker.js', import.meta.url), {type: 'module'}), onChange: render,
     onLog: line => { const atBottom = log.scrollTop+log.clientHeight >= log.scrollHeight-30; log.value += line+'\n'; if (atBottom) log.scrollTop = log.scrollHeight; },
   });
   try { decodePuzzle(scheduler.url); scheduler.start(); } catch (e) { if (scheduler.phase === 'idle') { scheduler.started = scheduler.now(); scheduler.phase = 'generating'; } scheduler.finish('error', e.message); }

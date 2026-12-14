@@ -13,7 +13,8 @@ assert ext in ('.js', '.wasm')
 rest = [v for v in rest if v != '-sSIDE_MODULE=2']
 if os.path.basename(root) in ('cspuz_solver_backend', 'dfs_solver'):
     exports = {'_solve_problem', '_enumerate_answers_problem', '_malloc', '_free',
-               '_numlin_cubes', '_numlin_solve_cube', '_numlin_split_cube', '_numlin_estimate_cube'}
+               '_numlin_cubes', '_numlin_solve_cube', '_numlin_split_cube', '_numlin_estimate_cube',
+               '_numlin_coop'}
     if os.path.basename(root) == 'dfs_solver':
         exports = {'_dfs_solve', '_dfs_prepare', '_malloc', '_free'}
     cleaned = []

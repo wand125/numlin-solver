@@ -5,13 +5,16 @@ WEB_DIR="$(cd "$(dirname "$0")" && pwd)"
 # revisions pinned in ../Cargo.toml. Override the locations with these variables.
 CSPUZ_CORE_DIR="${CSPUZ_CORE_DIR:-$WEB_DIR/../../cspuz_core}"
 ROWSCAN_DFS_DIR="${ROWSCAN_DFS_DIR:-$WEB_DIR/../../rowscan_dfs}"
-for d in "$CSPUZ_CORE_DIR" "$ROWSCAN_DFS_DIR/wasm"; do
-    [[ -d "$d" ]] || { echo "missing $d (see web/README.md, Build)" >&2; exit 2; }
-done
 case "${1:-}" in
     ""|--sat-only|--dfs-only) ;;
     *) echo "usage: $0 [--sat-only|--dfs-only]" >&2; exit 2 ;;
 esac
+if [[ "${1:-}" != "--dfs-only" && ! -d "$CSPUZ_CORE_DIR" ]]; then
+    echo "missing $CSPUZ_CORE_DIR (see web/README.md, Build)" >&2; exit 2
+fi
+if [[ "${1:-}" != "--sat-only" && ! -d "$ROWSCAN_DFS_DIR/wasm" ]]; then
+    echo "missing $ROWSCAN_DFS_DIR/wasm (see web/README.md, Build)" >&2; exit 2
+fi
 # Keep Emscripten's writable cache inside the allowed workspace. Seed the SDK
 # sysroot once; EM_CACHE can be overridden for another installed SDK.
 if [[ -z "${EM_CACHE:-}" ]]; then

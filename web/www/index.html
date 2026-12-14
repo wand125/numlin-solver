@@ -15,7 +15,7 @@
 })();
 </script>
 <style>html[data-i18n-pending] body { visibility: hidden; }</style>
-<link rel="stylesheet" href="style.css?v=10">
+<link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
 <main>
@@ -25,7 +25,14 @@
 <label class="url"><span data-i18n="url">Puzzle URL</span><input id="url" name="url" type="text" required data-i18n-placeholder="placeholder" placeholder="https://puzz.link/p?numlin/… or p?numlin/…" spellcheck="false"></label>
 <div class="controls">
 <label><span data-i18n="workers">Workers</span><input name="threads" type="number" min="1" max="64" step="1" required></label>
-<fieldset class="engine toggle"><legend data-i18n="engine">Engine</legend><label><input type="radio" name="engine" value="sat" checked><span data-i18n="sat">SAT cube-and-conquer</span></label><label><input type="radio" name="engine" value="dfs"><span data-i18n="dfs">clean-room row-scan DFS (rowscan_dfs, MIT)</span></label></fieldset>
+<label class="engine"><span data-i18n="engine">Engine</span>
+<select name="engine">
+<option value="portfolio" data-i18n="portfolio">Auto (cooperative SAT + DFS)</option>
+<option value="coop" data-i18n="coop">Cooperative SAT</option>
+<option value="sat" data-i18n="sat">SAT cube-and-conquer</option>
+<option value="dfs" data-i18n="dfs">Row-scan DFS</option>
+<option value="portfolio-old" data-i18n="portfolio_old">Plain SAT + cubes + DFS</option>
+</select></label>
 <button id="start" type="submit" data-i18n="start">Solve puzzle</button>
 <button id="stop" type="button" disabled data-i18n="stop">Stop</button>
 </div>
@@ -48,6 +55,6 @@
 <section class="log"><div class="log-heading"><h2 data-i18n="log">Log</h2><button id="download" type="button" disabled data-i18n="download">Download log</button></div><label class="sr-only" for="log" data-i18n="solver_log">Solver log</label><textarea id="log" readonly spellcheck="false"></textarea></section>
 <script id="result-json" type="application/json">null</script>
 </main>
-<script type="module" src="app.js?v=14"></script>
+<script type="module" src="app.js?v=15"></script>
 </body>
 </html>

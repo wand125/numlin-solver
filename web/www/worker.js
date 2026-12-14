@@ -33,6 +33,7 @@ self.onmessage = ({data: m}) => {
     const cube = {...m.cube, options: m.options};
     let result;
     switch (m.type) {
+      case 'coop': result = {packet: call('numlin_coop', m.url || '', m.payload)}; break;
       case 'cubes': result = call('numlin_cubes', m.url, m.options); break;
       // An empty edges array with next=0 is the unrestricted root, with these same options.
       case 'solve': result = call('numlin_solve_cube', m.url, cube, m.max); break;

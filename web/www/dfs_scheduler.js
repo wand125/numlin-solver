@@ -53,7 +53,7 @@ export class DFSScheduler {
       if (!this.active() || slot.terminated) return;
       try { this.message(slot, data); } catch (e) { this.finish('error', String(e.message || e)); }
     };
-    worker.onerror = e => { e.preventDefault?.(); if (this.active() && !slot.terminated) this.finish('error', e.message || 'clean-room row-scan DFS (rowscan_dfs, MIT) worker failed'); };
+    worker.onerror = worker.onmessageerror = e => { e.preventDefault?.(); if (this.active() && !slot.terminated) this.finish('error', e.message || 'clean-room row-scan DFS (rowscan_dfs, MIT) worker failed'); };
   }
   send(slot, type, direction, budget) {
     const token = ++this.serial;
@@ -61,7 +61,7 @@ export class DFSScheduler {
     const options = {direction:direction ?? -1, cut:this.o.cut, diag_shortcut:this.o.diag_shortcut, memo_bits:this.o.memo_bits};
     if (this.isRace && type === 'dfs') options.race_budget = 1;
     slot.worker.postMessage({type, token, url:this.url, options, ...(budget === undefined ? {} : {budget})});
-    if (type === 'dfs') this.startedDirections++;
+    if (type === 'dfs' && !slot.replaying) this.startedDirections++;
   }
   message(slot, data) {
     slot.peak = Math.max(slot.peak, data.memory_bytes || 0);
@@ -90,7 +90,13 @@ export class DFSScheduler {
     } else {
       // Resume reports cumulative compute time, including its earlier race run.
       this.cpu += data.elapsed_ms - slot.computeMs; slot.computeMs = data.elapsed_ms;
-      if (this.isRace && job.type === 'dfs') {
+      if (slot.replaying) {
+        slot.replaying = false;
+        if (data.direction !== this.continuation.direction || data.steps !== slot.raceReport.steps || data.finished) {
+          throw Error('DFS direction replay diverged');
+        }
+        this.send(slot, 'resume', data.direction, this.continuation.budget);
+      } else if (this.isRace && job.type === 'dfs') {
         const {type, token, memory_bytes, ...report} = data;
         slot.raceReport = report; this.done++;
         this.race.budget = report.race_budget;
@@ -98,7 +104,13 @@ export class DFSScheduler {
         this.log(`[race] direction ${report.direction}: steps ${report.steps} progress ${report.progress} est ${report.est_total ?? 'inf'}` +
           (report.direction === this.recommended ? ' (recommended)' : ''));
         if (this.done === 8) this.selectRace();
-        else this.pump();
+        else if (this.o.reuse_worker && this.limit === 1) {
+          // A portfolio reserves one instance for all eight trials. The next
+          // trial replaces the paused state, so replay the winner if needed.
+          slot.raceDirection = this.queue.shift();
+          slot.raceReport = null; slot.computeMs = 0;
+          this.send(slot, 'dfs', slot.raceDirection);
+        } else this.pump();
         this.onChange(this);
       } else {
         if (!this.isRace) this.done++;
@@ -126,7 +138,8 @@ export class DFSScheduler {
   }
   selectRace() {
     const winner = pickRaceDirection(this.race.directions, this.recommended);
-    const slot = this.slots.find(s => s.raceDirection === winner.direction);
+    const slot = this.o.reuse_worker && this.limit === 1
+      ? this.slots[0] : this.slots.find(s => s.raceDirection === winner.direction);
     this.race.elapsed_ms = this.now()-this.raceStarted;
     this.race.picks = [winner.direction];
     this.answer = winner.answer; this.answerSolutions = winner.solutions;
@@ -138,7 +151,11 @@ export class DFSScheduler {
       ? this.o.slice_steps : Math.max(this.race.budget, 200000);
     this.continuation = {worker:slot.id, direction:winner.direction, started:this.now(),
       lastLog:this.now(), slices:0, budget};
-    this.send(slot, 'resume', winner.direction, budget);
+    if (slot.raceDirection !== winner.direction) {
+      slot.replaying = true; slot.computeMs = 0;
+      slot.raceDirection = winner.direction; slot.raceReport = winner;
+      this.send(slot, 'dfs', winner.direction);
+    } else this.send(slot, 'resume', winner.direction, budget);
   }
   complete(data) {
     this.recent.unshift({id:`dir ${data.direction}`, answers:data.solutions, elapsed_ms:data.elapsed_ms});

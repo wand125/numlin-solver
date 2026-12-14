@@ -126,11 +126,11 @@ test('slice override, default minimum, stop during notification and stale replie
   }
 });
 
-async function realContinuation(url, unbudgeted=false) {
+async function realContinuation(url, unbudgeted=false, reuse_worker=false) {
   const workers=[], progress=[], budgets=[]; let scheduler, timer;
   try {
     const result=await new Promise((resolve,reject)=>{
-      scheduler=new DFSScheduler({url,options:{direction:'race',threads:8,cut:25,slice_steps:1},
+      scheduler=new DFSScheduler({url,options:{direction:'race',threads:reuse_worker ? 1 : 8,reuse_worker,cut:25,slice_steps:1},
         workerFactory:()=>{
           const thread=new Worker(new URL('./dfs-worker.mjs',import.meta.url));
           const worker={postMessage(message) {
@@ -154,6 +154,8 @@ async function realContinuation(url, unbudgeted=false) {
       scheduler.start();
     });
     assert.equal(result.status,'complete',result.error);
+    assert.equal(result.started_directions,8);
+    assert.equal(workers.length,reuse_worker ? 1 : 8);
     assert.ok(workers.every(w=>w.terminated));
     return {result,progress,budgets,slices:scheduler.continuation?.slices};
   } finally {
@@ -175,8 +177,9 @@ test('worker_threads: real wasm sliced continuation agrees with an unbudgeted re
   });
   const single=await realContinuation(url,true);
   assert.equal(single.slices,1);
+  const reused=await realContinuation(url,true,true);
   for (const key of ['direction','steps','solutions','answer','memo_hits','memo_stores'])
-    assert.deepEqual(sliced.result[key],single.result[key],key);
+    for (const other of [single,reused]) assert.deepEqual(sliced.result[key],other.result[key],key);
   t.diagnostic(`${sliced.slices} budgeted slices; ${sliced.progress.length} progress reports; `+
     `${sliced.result.steps} steps; ${sliced.result.solutions} solution(s); unbudgeted resume agrees`);
 });
