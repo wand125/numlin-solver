@@ -60,7 +60,7 @@ The page needs two WebAssembly bundles that are not stored in this repository. U
 
 | Engine | Source | Revision |
 |---|---|---|
-| Cooperative and cube SAT | [wand125/cspuz_core](https://github.com/wand125/cspuz_core) (a fork of semiexp/cspuz_core) | `f4914b4` plus `cspuz_solver_backend/src/numlin_coop/web.rs` and its integration |
+| Cooperative and cube SAT | [wand125/cspuz_core](https://github.com/wand125/cspuz_core) (a fork of semiexp/cspuz_core) | `5402d1e3e26085306d946059fd9a399afed3cd1b` |
 | Row-scan DFS | [wand125/rowscan_dfs](https://github.com/wand125/rowscan_dfs) | `ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47` |
 
 Prerequisites: Rust with the `wasm32-unknown-emscripten` target, Emscripten on `PATH`, Python 3. The bundles were last built with emcc 6.0.13. Check out both engines, then run the build script from this directory.

@@ -81,7 +81,7 @@ JSON の `solutions` は 0・1・2 のいずれかで、**2は2解以上**を表
 
 協調 SAT では、全スレッドが同じフロー制約つきのモデルを使います。1スレッドなら盤面全体を探索します。複数スレッドでは、フローのしきい値で探索を分け、スレッドあたり最大8個のキューブを用意して、短い学習節を交換します。手の空いたスレッドがあると、累計262,144回の衝突に達したスレッドは、長引いているキューブか最後のキューブを2つに分けられます。分けたキューブは、16,384回の衝突を重ねるまで再び分けられません。複数解の盤面では、最初に返る解が実行のたびに変わることがあります。
 
-[rowscan_dfs の README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core の NUMLIN-FORK.md](https://github.com/wand125/cspuz_core/blob/f4914b42b08871b5d0d04fa0d23095a45e2dc6fe/NUMLIN-FORK.md)
+[rowscan_dfs の README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core の NUMLIN-FORK.md](https://github.com/wand125/cspuz_core/blob/5402d1e3e26085306d946059fd9a399afed3cd1b/NUMLIN-FORK.md)
 
 ## Rust ライブラリ
 

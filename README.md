@@ -102,7 +102,7 @@ a long-running cube or the last cube. Each child must accumulate at least
 16,384 conflicts before it can be divided again.
 The first answer on a puzzle with several solutions can depend on scheduling.
 
-[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/f4914b42b08871b5d0d04fa0d23095a45e2dc6fe/NUMLIN-FORK.md)
+[rowscan_dfs README](https://github.com/wand125/rowscan_dfs/blob/ffceba7643fe9fd3d89ca5d6f5cf31d37b004a47/README.md) · [cspuz_core fork notes](https://github.com/wand125/cspuz_core/blob/5402d1e3e26085306d946059fd9a399afed3cd1b/NUMLIN-FORK.md)
 
 ## Rust library
 

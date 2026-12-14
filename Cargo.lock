@@ -158,7 +158,7 @@ dependencies = [
 [[package]]
 name = "cspuz_core"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
+source = "git+https://github.com/wand125/cspuz_core?rev=5402d1e3e26085306d946059fd9a399afed3cd1b#5402d1e3e26085306d946059fd9a399afed3cd1b"
 dependencies = [
  "cc",
 ]
@@ -166,7 +166,7 @@ dependencies = [
 [[package]]
 name = "cspuz_rs"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
+source = "git+https://github.com/wand125/cspuz_core?rev=5402d1e3e26085306d946059fd9a399afed3cd1b#5402d1e3e26085306d946059fd9a399afed3cd1b"
 dependencies = [
  "cspuz_core",
 ]
@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "cspuz_rs_puzzles"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
+source = "git+https://github.com/wand125/cspuz_core?rev=5402d1e3e26085306d946059fd9a399afed3cd1b#5402d1e3e26085306d946059fd9a399afed3cd1b"
 dependencies = [
  "base64",
  "cspuz_core",
@@ -186,7 +186,7 @@ dependencies = [
 [[package]]
 name = "cspuz_solver_backend"
 version = "0.1.0"
-source = "git+https://github.com/wand125/cspuz_core?rev=f4914b42b08871b5d0d04fa0d23095a45e2dc6fe#f4914b42b08871b5d0d04fa0d23095a45e2dc6fe"
+source = "git+https://github.com/wand125/cspuz_core?rev=5402d1e3e26085306d946059fd9a399afed3cd1b#5402d1e3e26085306d946059fd9a399afed3cd1b"
 dependencies = [
  "cspuz_rs",
  "cspuz_rs_puzzles",
